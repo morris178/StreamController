@@ -59,6 +59,7 @@ class App(Adw.Application):
         super().__init__(**kwargs)
         self.deck_manager = deck_manager
         self.daemon_only = gl.argparser.parse_args().daemon_only
+        self.daemon_hold = False
 
         self.register_sigint_handler()
 
@@ -90,6 +91,9 @@ class App(Adw.Application):
         log.trace("running: on_activate")
         if self.daemon_only:
             log.info("Starting in daemon-only mode (UI is created lazily on reopen)")
+            # Keep the GTK application alive without an initial window.
+            self.hold()
+            self.daemon_hold = True
         else:
             self.ensure_main_window(present=not gl.argparser.parse_args().b)
 
@@ -222,6 +226,10 @@ class App(Adw.Application):
             child.terminate()
 
         gl.tray_icon.stop()
+
+        if self.daemon_hold:
+            self.release()
+            self.daemon_hold = False
 
         # Close all decks
         gl.deck_manager.close_all()
