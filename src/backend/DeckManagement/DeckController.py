@@ -635,10 +635,7 @@ class DeckController:
             bool(config.get("loop", False)),
             int(config.get("fps", 30)),
         )
-        # Only skip when background is effectively disabled. If a media path is configured,
-        # re-apply on each page switch to avoid stale/missing tiles after rapid switches.
-        can_skip_background = background_signature[1] in [None, ""]
-        if can_skip_background and background_signature == self._last_background_signature:
+        if background_signature == self._last_background_signature:
             log.debug(f"[page-switch-phase] deck={self.serial_number()} phase=background skip=unchanged")
             return
         self._last_background_signature = background_signature
@@ -691,9 +688,7 @@ class DeckController:
             int(config.get("fps", 30)),
             int(config.get("brightness", 30)),
         )
-        # Keep conservative skip behavior: only skip when screensaver is disabled and has no media.
-        can_skip_screensaver = (not screensaver_signature[0]) and screensaver_signature[1] in [None, ""]
-        if can_skip_screensaver and screensaver_signature == self._last_screensaver_signature:
+        if screensaver_signature == self._last_screensaver_signature:
             log.debug(f"[page-switch-phase] deck={self.serial_number()} phase=screensaver skip=unchanged")
             return
         self._last_screensaver_signature = screensaver_signature
