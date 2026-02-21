@@ -785,11 +785,13 @@ class DeckController:
 
         old_tick = self.media_player.media_ticks
         old_time = time.time()
-        max_sync_wait = 0.03
-        while self.media_player.media_ticks <= old_tick and time.time() - old_time <= max_sync_wait:
-            time.sleep(0.01)
-        wait_for_tick_ms = (time.time() - old_time) * 1000
-        if wait_for_tick_ms >= max_sync_wait * 1000:
+        has_pending_media_work = bool(self.media_player.tasks or self.media_player.image_tasks or self.media_player.touchscreen_task is not None)
+        max_sync_wait = 0.015
+        if has_pending_media_work:
+            while self.media_player.media_ticks <= old_tick and time.time() - old_time <= max_sync_wait:
+                time.sleep(0.005)
+        wait_for_tick_ms = (time.time() - old_time) * 1000 if has_pending_media_work else 0.0
+        if has_pending_media_work and wait_for_tick_ms >= max_sync_wait * 1000:
             log.debug(f"[page-switch] deck={self.serial_number()} page={page.get_name()} wait_for_tick_timeout_ms={wait_for_tick_ms:.1f}")
 
         # Update ui
