@@ -535,6 +535,8 @@ def make_api_calls():
     
 @log.catch
 def main():
+    args = gl.argparser.parse_args()
+
     # Handle listing commands first (they don't need full initialization)
     if handle_listing_commands():
         return
@@ -570,7 +572,10 @@ def main():
     setup_autostart(auto_start)
     
     create_cache_folder()
-    threading.Thread(target=update_assets, name="update_assets").start()
+    if args.daemon_only:
+        log.info("Skipping startup store update thread in daemon-only mode")
+    else:
+        threading.Thread(target=update_assets, name="update_assets").start()
     load()
 
 if __name__ == "__main__":
