@@ -49,6 +49,12 @@ class BackgroundVideoCache:
             .get("performance", {})
             .get("background-max-cached-frames", 180)
         )
+        self.native_cache = OrderedDict()
+        self.max_native_cached_frames = int(
+            gl.settings_manager.get_app_settings()
+            .get("performance", {})
+            .get("background-max-native-cached-frames", self.max_cached_frames)
+        )
 
         thread = threading.Thread(target=self.load_cache, name="load_video_cache")
         thread.daemon = True
@@ -255,6 +261,40 @@ class BackgroundVideoCache:
                 if tile is not None:
                     tile.close()
 
+    def _trim_native_cache_to_limit(self) -> None:
+        if self.native_cache is None:
+            return
+        if self.max_native_cached_frames <= 0:
+            return
+        while len(self.native_cache) > self.max_native_cached_frames:
+            self.native_cache.popitem(last=False)
+
+    def get_native_tiles(self, n: int, deck, rotation: int) -> list[bytes]:
+        if self._closed:
+            return []
+        n = min(n, self.n_frames - 1)
+        if n < 0:
+            return []
+
+        cached = self.native_cache.get(n)
+        if cached is not None:
+            self.native_cache.move_to_end(n)
+            return cached
+
+        tiles = self.get_tiles(n)
+        if not tiles:
+            return []
+
+        native_tiles = []
+        for tile in tiles:
+            rgb_image = tile.convert("RGB").rotate(rotation)
+            native_tiles.append(PILHelper.to_native_key_format(deck, rgb_image))
+            rgb_image.close()
+
+        self.native_cache[n] = native_tiles
+        self._trim_native_cache_to_limit()
+        return native_tiles
+
     def close(self) -> None:
         import gc
         self._closed = True
@@ -273,5 +313,7 @@ class BackgroundVideoCache:
                 if tile is not None:
                     tile.close()
             self.last_tiles = []
+        if hasattr(self, "native_cache") and self.native_cache is not None:
+            self.native_cache.clear()
         self.cache = None
         gc.collect()
