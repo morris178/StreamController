@@ -158,6 +158,7 @@ class MediaPlayerThread(threading.Thread):
 
         self.pause = False
         self._stop = False
+        self._wake_event = threading.Event()
 
         self.tasks: list[MediaPlayerTask] = []
         self.image_tasks = {}
@@ -207,7 +208,8 @@ class MediaPlayerThread(threading.Thread):
             self.append_fps(1 / (end - start))
             self.update_low_fps_warning()
             wait = max(0, 1/target_fps - (end - start))
-            time.sleep(wait)
+            self._wake_event.wait(wait)
+            self._wake_event.clear()
 
             if self._stop:
                 break
@@ -252,6 +254,7 @@ class MediaPlayerThread(threading.Thread):
 
     def stop(self) -> None:
         self._stop = True
+        self._wake_event.set()
         while self.running:
             time.sleep(0.1)
 
@@ -265,6 +268,7 @@ class MediaPlayerThread(threading.Thread):
             task_label=task_label,
             created_at=time.time(),
         ))
+        self._wake_event.set()
 
     def add_touchscreen_task(self, native_image: bytes):
         self.touchscreen_task = MediaPlayerSetTouchscreenImageTask(
@@ -272,6 +276,7 @@ class MediaPlayerThread(threading.Thread):
             page=self.deck_controller.active_page,
             native_image=native_image
         )
+        self._wake_event.set()
 
     def add_image_task(self, key_index: int, native_image: bytes):
         self.image_tasks[key_index] = MediaPlayerSetImageTask(
@@ -280,6 +285,7 @@ class MediaPlayerThread(threading.Thread):
             key_index=key_index,
             native_image=native_image
         )
+        self._wake_event.set()
 
     def perform_media_player_tasks(self):
         for task in self.tasks.copy():
@@ -748,7 +754,7 @@ class DeckController:
 
         old_tick = self.media_player.media_ticks
         old_time = time.time()
-        max_sync_wait = 0.15
+        max_sync_wait = 0.03
         while self.media_player.media_ticks <= old_tick and time.time() - old_time <= max_sync_wait:
             time.sleep(0.01)
         wait_for_tick_ms = (time.time() - old_time) * 1000
