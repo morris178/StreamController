@@ -2759,6 +2759,8 @@ class ControllerKeyState(ControllerInputState):
     def set_image(self, key_image: "InputImage", update: bool = True) -> None:
         if self.key_image is not None:
             self.key_image.close()
+        if self.key_video is not None:
+            self.key_video.close()
 
         self.key_image = key_image
         self.key_video = None
@@ -2767,12 +2769,18 @@ class ControllerKeyState(ControllerInputState):
             self.update()
 
     def set_video(self, key_video: "InputVideo") -> None:
+        if self.key_video is not None:
+            self.key_video.close()
         self.key_video = key_video
         if self.key_image is not None:
             self.key_image.close()
         self.key_image = None
 
     def clear(self):
+        if self.key_image is not None:
+            self.key_image.close()
+        if self.key_video is not None:
+            self.key_video.close()
         self.key_image = None
         self.key_video = None
         self.label_manager.clear_labels()
