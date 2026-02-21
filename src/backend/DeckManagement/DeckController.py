@@ -295,7 +295,7 @@ class MediaPlayerThread(threading.Thread):
                 task_runtime = (time.time() - task_start) * 1000
                 queue_wait = (task_start - task.created_at) * 1000 if task.created_at else 0
                 if task_runtime > 60:
-                    log.debug(f"[media-task] deck={self.deck_controller.serial_number()} label={task.task_label or task._callable.__name__} queue_wait_ms={queue_wait:.1f} run_ms={task_runtime:.1f}")
+                    log.debug(f"[media-task] deck={self.deck_controller.safe_serial_number()} label={task.task_label or task._callable.__name__} queue_wait_ms={queue_wait:.1f} run_ms={task_runtime:.1f}")
 
             try:
                 self.tasks.remove(task)
@@ -455,6 +455,12 @@ class DeckController:
     @lru_cache(maxsize=None)
     def serial_number(self) -> str:
         return self.deck.get_serial_number()
+
+    def safe_serial_number(self) -> str:
+        try:
+            return self.serial_number()
+        except Exception:
+            return "unknown"
     
     def is_visual(self) -> bool:
         return self.deck.is_visual()
@@ -636,7 +642,7 @@ class DeckController:
             int(config.get("fps", 30)),
         )
         if background_signature == self._last_background_signature:
-            log.debug(f"[page-switch-phase] deck={self.serial_number()} phase=background skip=unchanged")
+            log.debug(f"[page-switch-phase] deck={self.safe_serial_number()} phase=background skip=unchanged")
             return
         self._last_background_signature = background_signature
 
@@ -646,7 +652,7 @@ class DeckController:
             loop=config.get("loop", False),
             fps=config.get("fps", 30),
         )
-        log.debug(f"[page-switch-phase] deck={self.serial_number()} phase=background ms={(time.time() - start) * 1000:.1f}")
+        log.debug(f"[page-switch-phase] deck={self.safe_serial_number()} phase=background ms={(time.time() - start) * 1000:.1f}")
 
     @log.catch
     def load_brightness(self, page: Page):
@@ -689,7 +695,7 @@ class DeckController:
             int(config.get("brightness", 30)),
         )
         if screensaver_signature == self._last_screensaver_signature:
-            log.debug(f"[page-switch-phase] deck={self.serial_number()} phase=screensaver skip=unchanged")
+            log.debug(f"[page-switch-phase] deck={self.safe_serial_number()} phase=screensaver skip=unchanged")
             return
         self._last_screensaver_signature = screensaver_signature
 
@@ -699,7 +705,7 @@ class DeckController:
         self.screen_saver.set_loop(config.get("loop", False))
         self.screen_saver.set_fps(config.get("fps", 30))
         self.screen_saver.set_brightness(config.get("brightness", 30))
-        log.debug(f"[page-switch-phase] deck={self.serial_number()} phase=screensaver ms={(time.time() - start) * 1000:.1f}")
+        log.debug(f"[page-switch-phase] deck={self.safe_serial_number()} phase=screensaver ms={(time.time() - start) * 1000:.1f}")
 
     @log.catch
     def load_all_inputs(self, page: Page, update: bool = True):
@@ -778,7 +784,7 @@ class DeckController:
             self.clear()
             return
 
-        log.info(f"Loading page {page.get_name()} on deck {self.deck.get_serial_number()}")
+        log.info(f"Loading page {page.get_name()} on deck {self.safe_serial_number()}")
 
         # Stop queued tasks
         self.clear_media_player_tasks()
@@ -792,7 +798,7 @@ class DeckController:
                 time.sleep(0.005)
         wait_for_tick_ms = (time.time() - old_time) * 1000 if has_pending_media_work else 0.0
         if has_pending_media_work and wait_for_tick_ms >= max_sync_wait * 1000:
-            log.debug(f"[page-switch] deck={self.serial_number()} page={page.get_name()} wait_for_tick_timeout_ms={wait_for_tick_ms:.1f}")
+            log.debug(f"[page-switch] deck={self.safe_serial_number()} page={page.get_name()} wait_for_tick_timeout_ms={wait_for_tick_ms:.1f}")
 
         # Update ui
         GLib.idle_add(self.update_ui_on_page_change) #TODO: Use new signal manager instead
@@ -826,15 +832,15 @@ class DeckController:
         gl.signal_manager.trigger_signal(Signals.ChangePage, self, old_path, self.active_page.json_path)
 
         total_ms = (time.time() - start) * 1000
-        log.info(f"Loaded page {page.get_name()} on deck {self.deck.get_serial_number()}")
-        log.info(f"[page-switch] deck={self.serial_number()} page={page.get_name()} total_ms={total_ms:.1f} wait_for_tick_ms={wait_for_tick_ms:.1f}")
-        log.debug(f"[page-switch-phase] deck={self.serial_number()} page={page.get_name()} brightness_ms={brightness_ms:.1f} screensaver_ms={screensaver_ms:.1f} initialize_actions_ms={initialize_actions_ms:.1f}")
+        log.info(f"Loaded page {page.get_name()} on deck {self.safe_serial_number()}")
+        log.info(f"[page-switch] deck={self.safe_serial_number()} page={page.get_name()} total_ms={total_ms:.1f} wait_for_tick_ms={wait_for_tick_ms:.1f}")
+        log.debug(f"[page-switch-phase] deck={self.safe_serial_number()} page={page.get_name()} brightness_ms={brightness_ms:.1f} screensaver_ms={screensaver_ms:.1f} initialize_actions_ms={initialize_actions_ms:.1f}")
 
         self._page_switch_counter += 1
         if self._page_switch_counter % 25 == 0:
             t_gc = time.time()
             gc.collect()
-            log.debug(f"[page-switch-phase] deck={self.serial_number()} phase=gc ms={(time.time() - t_gc) * 1000:.1f} switch_count={self._page_switch_counter}")
+            log.debug(f"[page-switch-phase] deck={self.safe_serial_number()} phase=gc ms={(time.time() - t_gc) * 1000:.1f} switch_count={self._page_switch_counter}")
 
     def set_brightness(self, value):
         value = min(100, max(0, value))
