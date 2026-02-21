@@ -146,6 +146,7 @@ class MediaPlayerThread(threading.Thread):
         super().__init__(name="MediaPlayerThread", daemon=True)
         self.deck_controller: DeckController = deck_controller
         self.FPS = 30 # Max refresh rate of the internal displays
+        self.idle_fps = 8 if gl.argparser.parse_args().daemon_only else self.FPS
 
         self.running = False
         self.media_ticks = 0
@@ -168,6 +169,8 @@ class MediaPlayerThread(threading.Thread):
 
         while True:
             start = time.time()
+            animated = self.has_animated_media()
+            target_fps = self.FPS if animated else self.idle_fps
 
             # self.check_connection()
 
@@ -179,13 +182,14 @@ class MediaPlayerThread(threading.Thread):
                         if self.media_ticks % video_each_nth_frame == 0:
                             self.deck_controller.background.update_tiles()
 
-                #TODO: generalize
-                for key in self.deck_controller.inputs[Input.Key]:
-                    cast("ControllerKey", key).on_media_player_tick()
+                if animated:
+                    #TODO: generalize
+                    for key in self.deck_controller.inputs[Input.Key]:
+                        cast("ControllerKey", key).on_media_player_tick()
 
-                for dial in self.deck_controller.inputs[Input.Dial]:
-                    cast("ControllerDial", dial).on_media_player_tick()
-                # self.deck_controller.update_all_inputs()
+                    for dial in self.deck_controller.inputs[Input.Dial]:
+                        cast("ControllerDial", dial).on_media_player_tick()
+                    # self.deck_controller.update_all_inputs()
 
                 # Perform media player tasks
                 self.perform_media_player_tasks()
@@ -197,7 +201,7 @@ class MediaPlayerThread(threading.Thread):
             # print(f"possible FPS: {1 / (end - start)}")
             self.append_fps(1 / (end - start))
             self.update_low_fps_warning()
-            wait = max(0, 1/self.FPS - (end - start))
+            wait = max(0, 1/target_fps - (end - start))
             time.sleep(wait)
 
             if self._stop:
@@ -291,6 +295,26 @@ class MediaPlayerThread(threading.Thread):
             self.touchscreen_task.run()
             del self.touchscreen_task
             self.touchscreen_task = None
+
+    def has_animated_media(self) -> bool:
+        if self.tasks or self.image_tasks or self.touchscreen_task is not None:
+            return True
+
+        background_video = self.deck_controller.background.video
+        if background_video is not None and background_video.page is self.deck_controller.active_page:
+            return True
+
+        for key in self.deck_controller.inputs[Input.Key]:
+            state = cast("ControllerKey", key).get_active_state()
+            if state.key_video or state.label_manager.get_has_scroll_labels():
+                return True
+
+        for dial in self.deck_controller.inputs[Input.Dial]:
+            state = cast("ControllerDial", dial).get_active_state()
+            if state.video or state.label_manager.get_has_scroll_labels():
+                return True
+
+        return False
     def check_connection(self):
         try:
             self.deck_controller.deck.get_firmware_version()
