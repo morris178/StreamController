@@ -1459,6 +1459,16 @@ class LabelManager:
                     return True
         return False
 
+    def has_any_text(self) -> bool:
+        for position in ["top", "center", "bottom"]:
+            page_label = self.page_labels.get(position)
+            action_label = self.action_labels.get(position)
+            if page_label is not None and page_label.text not in [None, ""]:
+                return True
+            if action_label is not None and action_label.text not in [None, ""]:
+                return True
+        return False
+
     def add_labels_to_image(self, image: Image.Image) -> Image.Image:
         # image = image.rotate(self.deck.get_rotation()*-1)
         draw = ImageDraw.Draw(image)
@@ -2104,6 +2114,21 @@ class ControllerKey(ControllerInput):
         return y * cols + x
 
     def update(self):
+        if self._can_use_background_video_fast_path():
+            background_tile = self.deck_controller.background.tiles[self.index]
+            if background_tile is None:
+                return
+
+            rgb_image = background_tile.convert("RGB").rotate(self.deck_controller.deck.get_rotation())
+            if self.deck_controller.is_visual():
+                native_image = PILHelper.to_native_key_format(self.deck_controller.deck, rgb_image)
+                rgb_image.close()
+                self.deck_controller.media_player.add_image_task(self.index, native_image)
+
+            del rgb_image
+            self.set_ui_key_image(background_tile.copy())
+            return
+
         image = self.get_current_image()
         
         # Handle transparency properly - composite RGBA onto RGB to preserve smooth edges
@@ -2121,6 +2146,30 @@ class ControllerKey(ControllerInput):
 
         del rgb_image
         self.set_ui_key_image(image)
+
+    def _can_use_background_video_fast_path(self) -> bool:
+        state = self.get_active_state()
+
+        if self.deck_controller.background.video is None:
+            return False
+        if self.deck_controller.background.video.page is not self.deck_controller.active_page:
+            return False
+        if self.is_pressed():
+            return False
+        if state._overlay:
+            return False
+        if state.key_image is not None or state.key_video is not None:
+            return False
+        if state.label_manager.has_any_text():
+            return False
+        if self.has_unavailable_action() and not self.deck_controller.screen_saver.showing:
+            return False
+
+        background_color = state.background_manager.get_composed_color()
+        if isinstance(background_color, (list, tuple)) and len(background_color) >= 4 and background_color[3] > 0:
+            return False
+
+        return True
 
     def get_active_state(self) -> "ControllerKeyState":
         return super().get_active_state()
