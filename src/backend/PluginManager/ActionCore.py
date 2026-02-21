@@ -59,6 +59,8 @@ if TYPE_CHECKING:
     from src.backend.DeckManagement.DeckController import ControllerInput, ControllerInputState
 
 class ActionCore(rpyc.Service):
+    backend_spawn_count = 0
+
     # Change to match your action
     def __init__(self, action_id: str, action_name: str,
                  deck_controller: "DeckController", page: "Page", plugin_base: "PluginBase", state: int,
@@ -526,6 +528,7 @@ class ActionCore(rpyc.Service):
         if self.backend_connection is not None:
             self.backend_connection.close()
         if self.backend_process is not None and self.backend_process.poll() is None:
+            log.info(f"[backend] stopping action backend pid={self.backend_process.pid} action={self.action_id}")
             self.backend_process.terminate()
         self.backend = None
         self.backend_process = None
@@ -559,6 +562,11 @@ class ActionCore(rpyc.Service):
 
         log.info(f"Launching backend: {command}")
         self.backend_process = subprocess.Popen(command, shell=True, start_new_session=open_in_terminal)
+        ActionCore.backend_spawn_count += 1
+        log.info(
+            f"[backend] started action backend pid={self.backend_process.pid} "
+            f"action={self.action_id} spawns={ActionCore.backend_spawn_count}"
+        )
 
         self.wait_for_backend()
 

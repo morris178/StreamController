@@ -42,6 +42,7 @@ class PluginBase(rpyc.Service):
 
     plugins = {}
     disabled_plugins = {}
+    backend_spawn_count = 0
 
     def __init__(self, use_legacy_locale: bool = True, legacy_dir: str = "locales"):
         self.backend_connection: Connection = None
@@ -603,6 +604,8 @@ class PluginBase(rpyc.Service):
         if self.backend_connection is not None:
             self.backend_connection.close()
         if self.backend_process is not None and self.backend_process.poll() is None:
+            plugin_id = self.get_plugin_id_from_folder_name()
+            log.info(f"[backend] stopping plugin backend pid={self.backend_process.pid} plugin={plugin_id}")
             self.backend_process.terminate()
         self.backend_connection = None
         self.backend_process = None
@@ -643,6 +646,12 @@ class PluginBase(rpyc.Service):
 
         log.info(f"Launching backend: {command}")
         self.backend_process = subprocess.Popen(command, shell=True, start_new_session=open_in_terminal)
+        PluginBase.backend_spawn_count += 1
+        plugin_id = self.get_plugin_id_from_folder_name()
+        log.info(
+            f"[backend] started plugin backend pid={self.backend_process.pid} "
+            f"plugin={plugin_id} spawns={PluginBase.backend_spawn_count}"
+        )
 
         self.wait_for_backend()
 
