@@ -38,3 +38,7 @@ echo "count=$count avg_total_ms=$avg_total p50_total_ms=$p50_total p95_total_ms=
 echo
 echo "Recent samples:"
 rg -N "\\[page-switch\\].*total_ms=" "$LOG_FILE" | tail -n 10
+
+echo
+echo "Recent phase samples:"
+rg -N "\\[page-switch-phase\\].*(initialize_actions_ms|brightness_ms|screensaver_ms|phase=background|phase=screensaver|phase=gc)" "$LOG_FILE" | tail -n 15

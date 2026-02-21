@@ -410,6 +410,9 @@ class DeckController:
 
         self.page_auto_loaded: bool = False
         self.last_manual_loaded_page_path: str = None
+        self._last_background_signature: tuple | None = None
+        self._last_screensaver_signature: tuple | None = None
+        self._page_switch_counter = 0
 
         deck_settings = self.get_deck_settings()
 
@@ -612,6 +615,7 @@ class DeckController:
 
     @log.catch
     def load_background(self, page: Page, update: bool = True):
+        start = time.time()
         deck_settings = self.get_deck_settings()
 
         deck_background_settings = deck_settings.get("background", {})
@@ -625,12 +629,24 @@ class DeckController:
         else:
             config = {}
 
+        background_signature = (
+            bool(config.get("media-path")),
+            config.get("media-path"),
+            bool(config.get("loop", False)),
+            int(config.get("fps", 30)),
+        )
+        if background_signature == self._last_background_signature:
+            log.debug(f"[page-switch-phase] deck={self.serial_number()} phase=background skip=unchanged")
+            return
+        self._last_background_signature = background_signature
+
         self.background.set_from_path(
             path=config.get("media-path"),
             update=update,
             loop=config.get("loop", False),
             fps=config.get("fps", 30),
         )
+        log.debug(f"[page-switch-phase] deck={self.serial_number()} phase=background ms={(time.time() - start) * 1000:.1f}")
 
     @log.catch
     def load_brightness(self, page: Page):
@@ -651,6 +667,7 @@ class DeckController:
 
     @log.catch
     def load_screensaver(self, page: Page):
+        start = time.time()
         deck_settings = self.get_deck_settings()
         deck_screensaver_settings = deck_settings.get("screensaver", {})
         page_screensaver_settings = page.dict.get("settings", {}).get("screensaver", {})
@@ -663,12 +680,26 @@ class DeckController:
         else:
             config = {}
 
+        screensaver_signature = (
+            bool(config.get("enable", False)),
+            config.get("media-path"),
+            int(config.get("time-delay", 5)),
+            bool(config.get("loop", False)),
+            int(config.get("fps", 30)),
+            int(config.get("brightness", 30)),
+        )
+        if screensaver_signature == self._last_screensaver_signature:
+            log.debug(f"[page-switch-phase] deck={self.serial_number()} phase=screensaver skip=unchanged")
+            return
+        self._last_screensaver_signature = screensaver_signature
+
         self.screen_saver.set_media_path(config.get("media-path"))
         self.screen_saver.set_enable(config.get("enable", False))
         self.screen_saver.set_time(config.get("time-delay", 5))
         self.screen_saver.set_loop(config.get("loop", False))
         self.screen_saver.set_fps(config.get("fps", 30))
         self.screen_saver.set_brightness(config.get("brightness", 30))
+        log.debug(f"[page-switch-phase] deck={self.serial_number()} phase=screensaver ms={(time.time() - start) * 1000:.1f}")
 
     @log.catch
     def load_all_inputs(self, page: Page, update: bool = True):
@@ -768,13 +799,23 @@ class DeckController:
             # self.load_background(page, update=False)
             self.media_player.add_task(self.load_background, page, update=False, task_label=f"load_background:{page.get_name()}")
         if load_brightness:
+            t_brightness = time.time()
             self.load_brightness(page)
+            brightness_ms = (time.time() - t_brightness) * 1000
+        else:
+            brightness_ms = 0.0
         if load_screensaver:
+            t_screensaver = time.time()
             self.load_screensaver(page)
+            screensaver_ms = (time.time() - t_screensaver) * 1000
+        else:
+            screensaver_ms = 0.0
         if load_inputs:
             self.media_player.add_task(self.load_all_inputs, page, update=False, task_label=f"load_all_inputs:{page.get_name()}")
 
+        t_initialize_actions = time.time()
         self.active_page.initialize_actions()
+        initialize_actions_ms = (time.time() - t_initialize_actions) * 1000
 
         # Load page onto deck
         self.media_player.add_task(self.update_all_inputs, task_label=f"update_all_inputs:{page.get_name()}")
@@ -782,9 +823,16 @@ class DeckController:
         # Notify plugin actions
         gl.signal_manager.trigger_signal(Signals.ChangePage, self, old_path, self.active_page.json_path)
 
+        total_ms = (time.time() - start) * 1000
         log.info(f"Loaded page {page.get_name()} on deck {self.deck.get_serial_number()}")
-        log.info(f"[page-switch] deck={self.serial_number()} page={page.get_name()} total_ms={(time.time() - start) * 1000:.1f} wait_for_tick_ms={wait_for_tick_ms:.1f}")
-        gc.collect()
+        log.info(f"[page-switch] deck={self.serial_number()} page={page.get_name()} total_ms={total_ms:.1f} wait_for_tick_ms={wait_for_tick_ms:.1f}")
+        log.debug(f"[page-switch-phase] deck={self.serial_number()} page={page.get_name()} brightness_ms={brightness_ms:.1f} screensaver_ms={screensaver_ms:.1f} initialize_actions_ms={initialize_actions_ms:.1f}")
+
+        self._page_switch_counter += 1
+        if self._page_switch_counter % 25 == 0:
+            t_gc = time.time()
+            gc.collect()
+            log.debug(f"[page-switch-phase] deck={self.serial_number()} phase=gc ms={(time.time() - t_gc) * 1000:.1f} switch_count={self._page_switch_counter}")
 
     def set_brightness(self, value):
         value = min(100, max(0, value))
