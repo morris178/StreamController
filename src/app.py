@@ -133,7 +133,30 @@ class App(Adw.Application):
 
         self.show_donate(ignore_background_launch=True)
 
+    def ensure_ui_services(self):
+        from src.backend.AssetManagerBackend import AssetManagerBackend
+        from src.backend.IconPackManagement.IconPackManager import IconPackManager
+        from src.backend.WallpaperPackManagement.WallpaperPackManager import WallpaperPackManager
+        from src.backend.SDPlusBarWallpaperPackManagement.SDPlusBarWallpaperPackManager import SDPlusBarWallpaperPackManager
+        from src.backend.Store.StoreBackend import StoreBackend
+
+        if gl.asset_manager_backend is None:
+            gl.asset_manager_backend = AssetManagerBackend()
+        if gl.icon_pack_manager is None:
+            gl.icon_pack_manager = IconPackManager()
+        if gl.wallpaper_pack_manager is None:
+            gl.wallpaper_pack_manager = WallpaperPackManager()
+        if gl.sd_plus_bar_wallpaper_pack_manager is None:
+            gl.sd_plus_bar_wallpaper_pack_manager = SDPlusBarWallpaperPackManager()
+        if gl.store_backend is None:
+            gl.store_backend = StoreBackend()
+
+        # Load remaining plugins when opening the full UI.
+        gl.plugin_manager.load_plugins(show_notification=False)
+        gl.plugin_manager.generate_action_index()
+
     def ensure_main_window(self, present: bool = False):
+        self.ensure_ui_services()
         if not hasattr(self, "main_win"):
             self.main_win = MainWindow(application=self, deck_manager=self.deck_manager)
             self.shortcuts = ShortcutsWindow(app=self, application=self)
@@ -259,6 +282,7 @@ class App(Adw.Application):
 
     @log.catch
     def _update_all_assets(self):
+        self.ensure_ui_services()
         self.set_working(True)
 
         asyncio.run(gl.store_backend.update_everything())
@@ -273,6 +297,7 @@ class App(Adw.Application):
 
     @log.catch
     def _install_plugin(self, plugin_id: str):
+        self.ensure_ui_services()
         plugin = asyncio.run(gl.store_backend.get_plugin_for_id(plugin_id=plugin_id))
 
         self.set_working(True)
