@@ -12,6 +12,8 @@ This programm comes with ABSOLUTELY NO WARRANTY!
 You should have received a copy of the GNU General Public License
 along with this program. If not, see <https://www.gnu.org/licenses/>.
 """
+import math
+
 from src.backend.DeckManagement.Subclasses.SingleKeyAsset import SingleKeyAsset
 from src.backend.DeckManagement.Subclasses.key_video_cache import VideoFrameCache
 from PIL import Image
@@ -34,7 +36,8 @@ class InputVideo(SingleKeyAsset):
         self.active_frame: int = -1
 
     def get_next_frame(self) -> Image:
-        every_n_frames = self.controller_input.deck_controller.media_player.FPS // self.fps
+        target_fps = max(1, min(self.controller_input.deck_controller.media_player.FPS, int(self.fps or 1)))
+        every_n_frames = max(1, math.ceil(self.controller_input.deck_controller.media_player.FPS / target_fps))
         if self.controller_input.media_ticks % every_n_frames == 0:
             self.active_frame += 1
 

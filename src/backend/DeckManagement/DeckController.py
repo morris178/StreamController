@@ -13,6 +13,7 @@ You should have received a copy of the GNU General Public License
 along with this program. If not, see <https://www.gnu.org/licenses/>.
 """
 import gc
+import math
 import os
 import statistics
 import threading
@@ -184,7 +185,9 @@ class MediaPlayerThread(threading.Thread):
                 if self.deck_controller.background.video is not None:
                     if self.deck_controller.background.video.page is self.deck_controller.active_page:
                         # There is a background video
-                        video_each_nth_frame = self.FPS // self.deck_controller.background.video.fps
+                        requested_fps = int(self.deck_controller.background.video.fps or self.FPS)
+                        effective_fps = max(1, min(self.FPS, requested_fps))
+                        video_each_nth_frame = max(1, math.ceil(self.FPS / effective_fps))
                         if self.media_ticks % video_each_nth_frame == 0:
                             self.deck_controller.background.update_tiles()
 
