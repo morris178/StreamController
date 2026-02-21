@@ -314,7 +314,11 @@ class DeckManager:
 
                 # Force reload of current page to restore backgrounds/screensaver/media on device.
                 if deck_controller.active_page is not None:
-                    deck_controller.load_page(deck_controller.active_page, allow_reload=True)
+                    deck_controller.load_page(
+                        deck_controller.active_page,
+                        allow_reload=True,
+                        force_background_reload=True,
+                    )
                 else:
                     deck_controller.load_default_page()
 

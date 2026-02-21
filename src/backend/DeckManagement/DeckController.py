@@ -620,7 +620,7 @@ class DeckController:
             del gl.api_state_requests[self.serial_number()]
 
     @log.catch
-    def load_background(self, page: Page, update: bool = True):
+    def load_background(self, page: Page, update: bool = True, force_reload: bool = False):
         start = time.time()
         deck_settings = self.get_deck_settings()
 
@@ -641,7 +641,7 @@ class DeckController:
             bool(config.get("loop", False)),
             int(config.get("fps", 30)),
         )
-        if background_signature == self._last_background_signature:
+        if not force_reload and background_signature == self._last_background_signature:
             log.debug(f"[page-switch-phase] deck={self.safe_serial_number()} phase=background skip=unchanged")
             return
         self._last_background_signature = background_signature
@@ -762,7 +762,7 @@ class DeckController:
             self.background.image = None
 
     @log.catch
-    def load_page(self, page: Page, load_brightness: bool = True, load_screensaver: bool = True, load_background: bool = True, load_inputs: bool = True, allow_reload: bool = True):
+    def load_page(self, page: Page, load_brightness: bool = True, load_screensaver: bool = True, load_background: bool = True, load_inputs: bool = True, allow_reload: bool = True, force_background_reload: bool = False):
         if not self.get_alive(): return
 
         start = time.time()
@@ -805,7 +805,13 @@ class DeckController:
 
         if load_background:
             # self.load_background(page, update=False)
-            self.media_player.add_task(self.load_background, page, update=False, task_label=f"load_background:{page.get_name()}")
+            self.media_player.add_task(
+                self.load_background,
+                page,
+                update=False,
+                force_reload=force_background_reload,
+                task_label=f"load_background:{page.get_name()}",
+            )
         if load_brightness:
             t_brightness = time.time()
             self.load_brightness(page)
