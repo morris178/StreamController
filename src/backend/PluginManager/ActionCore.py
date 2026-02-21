@@ -66,6 +66,7 @@ class ActionCore(rpyc.Service):
         self.backend_connection: Connection = None
         self.backend: netref = None
         self.server: ThreadedServer = None
+        self.backend_process: subprocess.Popen | None = None
         
         self.deck_controller = deck_controller
         self.page = page
@@ -524,9 +525,16 @@ class ActionCore(rpyc.Service):
             self.server.close()
         if self.backend_connection is not None:
             self.backend_connection.close()
+        if self.backend_process is not None and self.backend_process.poll() is None:
+            self.backend_process.terminate()
         self.backend = None
+        self.backend_process = None
     
     def launch_backend(self, backend_path: str, venv_path: str = None, open_in_terminal: bool = False):
+        if self.backend_process is not None and self.backend_process.poll() is None:
+            log.info("Backend process already running, skipping launch.")
+            return
+
         self.start_server()
         port = self.server.port
 
@@ -550,7 +558,7 @@ class ActionCore(rpyc.Service):
             command += f"python3 {backend_path} --port={port}"
 
         log.info(f"Launching backend: {command}")
-        subprocess.Popen(command, shell=True, start_new_session=open_in_terminal)
+        self.backend_process = subprocess.Popen(command, shell=True, start_new_session=open_in_terminal)
 
         self.wait_for_backend()
 
@@ -575,8 +583,7 @@ class ActionCore(rpyc.Service):
         return True
     
     def on_removed_from_cache(self) -> None:
-        #TODO: Fully implement
-        pass
+        self.on_disconnect()
 
     def on_remove(self) -> None:
         #TODO: Fully implement
