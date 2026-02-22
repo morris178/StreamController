@@ -1223,6 +1223,15 @@ class BackgroundVideo(BackgroundVideoCache):
                 self.active_frame = 0
         
         return self.get_frame(self.active_frame)
+
+    def get_current_native_tiles(self) -> list[bytes]:
+        if self.active_frame < 0:
+            return []
+        return self.get_native_tiles(
+            self.active_frame,
+            deck=self.deck_controller.deck,
+            rotation=self.deck_controller.deck.get_rotation(),
+        )
     
     def create_full_deck_sized_image(self, frame: Image.Image) -> Image.Image:
         key_rows, key_cols = self.deck_controller.deck.key_layout()
@@ -2162,6 +2171,26 @@ class ControllerKey(ControllerInput):
         return y * cols + x
 
     def update(self):
+        if self._can_use_background_video_fast_path():
+            background_video = self.deck_controller.background.video
+            native_tiles = background_video.get_current_native_tiles() if background_video is not None else []
+            if self.deck_controller.is_visual() and native_tiles and self.index < len(native_tiles):
+                self.deck_controller.media_player.add_image_task(self.index, native_tiles[self.index])
+            else:
+                background_tile = self.deck_controller.background.tiles[self.index]
+                if background_tile is None:
+                    return
+                rgb_image = background_tile.convert("RGB").rotate(self.deck_controller.deck.get_rotation())
+                if self.deck_controller.is_visual():
+                    native_image = PILHelper.to_native_key_format(self.deck_controller.deck, rgb_image)
+                    rgb_image.close()
+                    self.deck_controller.media_player.add_image_task(self.index, native_image)
+                del rgb_image
+
+            background_tile_for_ui = self.deck_controller.background.tiles[self.index]
+            if background_tile_for_ui is not None:
+                self.set_ui_key_image(background_tile_for_ui.copy())
+            return
         image = self.get_current_image()
         
         # Handle transparency properly - composite RGBA onto RGB to preserve smooth edges

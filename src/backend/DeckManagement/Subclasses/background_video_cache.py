@@ -46,6 +46,7 @@ class BackgroundVideoCache:
 
         self.cache_stored = False
         self._closed = False
+        self.native_cache = OrderedDict()
         thread = threading.Thread(target=self.load_cache, name="load_video_cache")
         thread.daemon = True
         thread.start()
@@ -260,6 +261,30 @@ class BackgroundVideoCache:
 
         return True
 
+    def get_native_tiles(self, n: int, deck, rotation: int) -> list[bytes]:
+        if self._closed:
+            return []
+        n = min(n, self.n_frames - 1)
+        if n < 0:
+            return []
+
+        cached = self.native_cache.get(n)
+        if cached is not None:
+            self.native_cache.move_to_end(n)
+            return cached
+
+        tiles = self.get_tiles(n)
+        if not tiles:
+            return []
+
+        native_tiles = []
+        for tile in tiles:
+            rgb_image = tile.convert("RGB").rotate(rotation)
+            native_tiles.append(PILHelper.to_native_key_format(deck, rgb_image))
+            rgb_image.close()
+
+        self.native_cache[n] = native_tiles
+        return native_tiles
     def close(self) -> None:
         import gc
         self._closed = True
@@ -278,5 +303,7 @@ class BackgroundVideoCache:
                 if tile is not None:
                     tile.close()
             self.last_tiles = []
+        if hasattr(self, "native_cache") and self.native_cache is not None:
+            self.native_cache.clear()
         self.cache = None
         gc.collect()
