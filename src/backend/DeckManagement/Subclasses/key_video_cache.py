@@ -22,16 +22,20 @@ from PIL import Image, ImageOps
 import cv2
 from loguru import logger as log
 import globals as gl
+from src.backend.DeckManagement.Subclasses.video_backend import open_video_capture
 
 VID_CACHE = os.path.join(gl.DATA_PATH, "cache", "videos")
 
 class VideoFrameCache:
-    def __init__(self, video_path, size: tuple[int, int]):
+    def __init__(self, video_path, size: tuple[int, int], target_fps: int | None = None):
         self.lock = threading.Lock()
 
         self.video_path = video_path
-        self.cap = cv2.VideoCapture(video_path)
-        self.n_frames = int(self.cap.get(cv2.CAP_PROP_FRAME_COUNT))
+        self.target_fps = int(target_fps or 0)
+        self.cap = None
+        self.backend_name = "opencv"
+        self._open_capture()
+        self.n_frames = self._read_n_frames()
         self.cache = {}
         self.size = size
         self.last_decoded_frame = None
@@ -55,6 +59,43 @@ class VideoFrameCache:
 
         log.trace(f"Size of capture: {sys.getsizeof(self.cap) / 1024 / 1024:.2f} MB")
 
+    def _open_capture(self):
+        if self.cap is not None:
+            self.cap.release()
+        self.cap, self.backend_name = open_video_capture(self.video_path, target_fps=self.target_fps)
+
+    def _switch_to_opencv_fallback(self) -> bool:
+        if self.cap is not None:
+            self.cap.release()
+        self.cap = cv2.VideoCapture(self.video_path)
+        self.backend_name = "opencv"
+        if self.cap is not None and self.cap.isOpened():
+            log.warning("GStreamer runtime decode failed; switched key video backend to OpenCV")
+            return True
+        log.error("Failed to switch key video backend to OpenCV after GStreamer runtime failure")
+        return False
+
+    def _read_n_frames(self) -> int:
+        if self.cap is None:
+            return 0
+        n_frames = int(self.cap.get(cv2.CAP_PROP_FRAME_COUNT))
+        if n_frames > 0:
+            return n_frames
+        fallback_cap = cv2.VideoCapture(self.video_path)
+        fallback_n_frames = int(fallback_cap.get(cv2.CAP_PROP_FRAME_COUNT))
+        fallback_cap.release()
+        if fallback_n_frames > 0:
+            return fallback_n_frames
+        return 1
+
+    def _seek_to_frame(self, n: int) -> None:
+        with self.lock:
+            seek_ok = self.cap.set(cv2.CAP_PROP_POS_FRAMES, n)
+            if seek_ok:
+                return
+            self._open_capture()
+            self.last_frame_index = -1
+
     def get_frame(self, n):
         n = min(n, self.n_frames - 1)
         if self.is_cache_complete():
@@ -67,15 +108,21 @@ class VideoFrameCache:
 
         # If the requested frame is before the last decoded one, reset the capture
         if n < self.last_frame_index:
-            with self.lock:
-                self.cap.set(cv2.CAP_PROP_POS_FRAMES, n)
-            self.last_frame_index = n - 1
+            if self._seek_to_frame(n):
+                self.last_frame_index = n - 1
+            else:
+                self.last_frame_index = -1
 
         # Decode frames until the nth frame
+        tried_runtime_failover = False
         while self.last_frame_index < n:
             with self.lock:
                 success, frame = self.cap.read()
             if not success:
+                if self.backend_name == "gstreamer" and not tried_runtime_failover:
+                    tried_runtime_failover = True
+                    if self._switch_to_opencv_fallback():
+                        continue
                 break  # Reached the end of the video
             self.last_frame_index += 1
             

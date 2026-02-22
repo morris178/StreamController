@@ -13,9 +13,11 @@ You should have received a copy of the GNU General Public License
 along with this program. If not, see <https://www.gnu.org/licenses/>.
 """
 import gc
-import math
+import hashlib
+import json
 import os
 import statistics
+import struct
 import threading
 import time
 # Import Python modules
@@ -66,6 +68,8 @@ if TYPE_CHECKING:
 
 # Import globals
 import globals as gl
+FULL_LAYOUT_NATIVE_CACHE_ROOT = os.path.join(gl.DATA_PATH, "cache", "videos", "full_layout_native")
+os.makedirs(FULL_LAYOUT_NATIVE_CACHE_ROOT, exist_ok=True)
 
 
 @dataclass
@@ -169,32 +173,120 @@ class MediaPlayerThread(threading.Thread):
         self.old_warning_state = False
 
         self.show_fps_warnings = gl.settings_manager.get_app_settings().get("warnings", {}).get("enable-fps-warnings", True)
+        self._last_media_loop_time = time.perf_counter()
+        self._background_video_frame_accumulator = 0.0
+        self._native_disk_cache_only_logged = False
+        self._native_disk_cache_mixed_logged = False
+        self._full_layout_cache_logged = False
 
     # @log.catch
     def run(self):
         self.running = True
 
         while True:
+            now = time.perf_counter()
+            elapsed = max(0.0, now - self._last_media_loop_time)
+            self._last_media_loop_time = now
             start = time.time()
+            background_video = self.deck_controller.background.video
+            has_active_background_video = background_video is not None and background_video.page is self.deck_controller.active_page
             animated = self.has_animated_media()
-            target_fps = self.FPS if animated else self.idle_fps
+            target_fps = self.FPS if (animated or has_active_background_video) else self.idle_fps
+            handled_full_layout_cache = False
+            full_layout_dynamic_keys: list[int] = []
 
             # self.check_connection()
 
             if not self.pause:
-                if self.deck_controller.background.video is not None:
-                    if self.deck_controller.background.video.page is self.deck_controller.active_page:
+                if background_video is not None:
+                    if has_active_background_video:
                         # There is a background video
-                        requested_fps = int(self.deck_controller.background.video.fps or self.FPS)
+                        requested_fps = int(background_video.fps or self.FPS)
                         effective_fps = max(1, min(self.FPS, requested_fps))
-                        video_each_nth_frame = max(1, math.ceil(self.FPS / effective_fps))
-                        if self.media_ticks % video_each_nth_frame == 0:
-                            self.deck_controller.background.update_tiles()
+                        self._background_video_frame_accumulator += elapsed * effective_fps
+                        frames_to_advance = int(self._background_video_frame_accumulator)
+                        if frames_to_advance > 0:
+                            self._background_video_frame_accumulator -= frames_to_advance
+                            if background_video.n_frames > 0:
+                                # Catch up without rendering multiple intermediate frames in one cycle.
+                                skip_frames = max(0, min(frames_to_advance - 1, 2))
+                                if skip_frames > 0:
+                                    if background_video.loop:
+                                        background_video.active_frame = (background_video.active_frame + skip_frames) % background_video.n_frames
+                                    else:
+                                        background_video.active_frame = min(background_video.n_frames - 1, background_video.active_frame + skip_frames)
+                            if background_video.can_stream_full_layout_native_cache(self.deck_controller.active_page):
+                                if not self._full_layout_cache_logged:
+                                    log.info("Using full-layout native cache path for background playback (skipping live decode/compositing)")
+                                    self._full_layout_cache_logged = True
+                                self._native_disk_cache_only_logged = False
+                                self._native_disk_cache_mixed_logged = False
+                                background_video.advance_frame()
+                                frame_native = background_video.get_current_full_layout_native_frame(self.deck_controller.active_page)
+                                cached_dynamic_keys = background_video.get_full_layout_dynamic_key_indices()
+                                runtime_dynamic_keys = background_video.get_full_layout_runtime_dynamic_key_indices()
+                                full_layout_dynamic_keys = sorted(set(cached_dynamic_keys) | set(runtime_dynamic_keys))
+                                if self.deck_controller.is_visual() and frame_native:
+                                    full_layout_dynamic_set = set(full_layout_dynamic_keys)
+                                    for key_index, native_image in enumerate(frame_native):
+                                        if key_index in full_layout_dynamic_set:
+                                            continue
+                                        if not native_image:
+                                            continue
+                                        self.add_image_task(key_index, native_image)
+                                    if full_layout_dynamic_keys:
+                                        background_video.hint_native_prefetch()
+                                        if cached_dynamic_keys and not background_video.apply_current_dynamic_background_tiles_to_background(self.deck_controller.background):
+                                            self.deck_controller.background.update_tiles_for_keys(cached_dynamic_keys)
+                                        runtime_only_dynamic_keys = [k for k in full_layout_dynamic_keys if k not in set(cached_dynamic_keys)]
+                                        if runtime_only_dynamic_keys:
+                                            self.deck_controller.background.update_tiles_for_keys(runtime_only_dynamic_keys)
+                                    handled_full_layout_cache = True
+                                else:
+                                    self.deck_controller.background.update_tiles()
+                            else:
+                                self._full_layout_cache_logged = False
+                                background_mode, blocking_keys, blocking_info = self.deck_controller.background.get_native_disk_cache_playback_mode()
+                                if background_mode == "native-only":
+                                    if not self._native_disk_cache_only_logged:
+                                        log.info("Using native disk cache only path for background playback (skipping per-frame PIL tile decode)")
+                                        self._native_disk_cache_only_logged = True
+                                    self._native_disk_cache_mixed_logged = False
+                                    background_video.advance_frame()
+                                    background_video.hint_native_prefetch()
+                                elif background_mode == "native-mixed":
+                                    self._native_disk_cache_only_logged = False
+                                    if not self._native_disk_cache_mixed_logged:
+                                        log.info(f"Using mixed native background path; decoding only blocking keys: {blocking_info}")
+                                        self._native_disk_cache_mixed_logged = True
+                                    background_video.advance_frame()
+                                    background_video.hint_native_prefetch()
+                                    self.deck_controller.background.update_tiles_for_keys(blocking_keys)
+                                else:
+                                    self._native_disk_cache_only_logged = False
+                                    self._native_disk_cache_mixed_logged = False
+                                    self.deck_controller.background.update_tiles()
+                    else:
+                        self._full_layout_cache_logged = False
+                        self._native_disk_cache_only_logged = False
+                        self._native_disk_cache_mixed_logged = False
+                        self._background_video_frame_accumulator = 0.0
+                else:
+                    self._full_layout_cache_logged = False
+                    self._native_disk_cache_only_logged = False
+                    self._native_disk_cache_mixed_logged = False
+                    self._background_video_frame_accumulator = 0.0
 
                 if animated:
                     #TODO: generalize
-                    for key in self.deck_controller.inputs[Input.Key]:
-                        cast("ControllerKey", key).on_media_player_tick()
+                    if handled_full_layout_cache and full_layout_dynamic_keys:
+                        for key_index in full_layout_dynamic_keys:
+                            key = self.deck_controller.get_key_by_index(key_index)
+                            if key is not None:
+                                cast("ControllerKey", key).on_media_player_tick()
+                    elif not handled_full_layout_cache:
+                        for key in self.deck_controller.inputs[Input.Key]:
+                            cast("ControllerKey", key).on_media_player_tick()
 
                     for dial in self.deck_controller.inputs[Input.Dial]:
                         cast("ControllerDial", dial).on_media_player_tick()
@@ -416,6 +508,9 @@ class DeckController:
         self._last_background_signature: tuple | None = None
         self._last_screensaver_signature: tuple | None = None
         self._page_switch_counter = 0
+        self._background_video_warmup_thread: Thread | None = None
+        self._background_video_warmup_started = False
+        self._shared_background_video_frame_by_hash: dict[str, int] = {}
 
         deck_settings = self.get_deck_settings()
 
@@ -645,6 +740,12 @@ class DeckController:
             int(config.get("fps", 30)),
         )
         if not force_reload and background_signature == self._last_background_signature:
+            # Background media config is unchanged, but page switch still requires rebinding
+            # the shared background video object to the new active page.
+            if self.background.video is not None:
+                self.background.video.page = page
+                self.background.video.fps = int(config.get("fps", 30))
+                self.background.video.loop = bool(config.get("loop", False))
             log.debug(f"[page-switch-phase] deck={self.safe_serial_number()} phase=background skip=unchanged")
             return
         self._last_background_signature = background_signature
@@ -829,6 +930,7 @@ class DeckController:
             screensaver_ms = 0.0
         if load_inputs:
             self.media_player.add_task(self.load_all_inputs, page, update=False, task_label=f"load_all_inputs:{page.get_name()}")
+            self.media_player.add_task(self.prepare_full_layout_background_cache, page, task_label=f"prepare_full_layout_cache:{page.get_name()}")
 
         t_initialize_actions = time.time()
         self.active_page.initialize_actions()
@@ -844,6 +946,7 @@ class DeckController:
         log.info(f"Loaded page {page.get_name()} on deck {self.safe_serial_number()}")
         log.info(f"[page-switch] deck={self.safe_serial_number()} page={page.get_name()} total_ms={total_ms:.1f} wait_for_tick_ms={wait_for_tick_ms:.1f}")
         log.debug(f"[page-switch-phase] deck={self.safe_serial_number()} page={page.get_name()} brightness_ms={brightness_ms:.1f} screensaver_ms={screensaver_ms:.1f} initialize_actions_ms={initialize_actions_ms:.1f}")
+        self._maybe_start_background_video_cache_warmup()
 
         self._page_switch_counter += 1
         if self._page_switch_counter % 25 == 0:
@@ -888,7 +991,7 @@ class DeckController:
             if not self.screen_saver.showing and True:
                 for t in self.inputs:
                     for i in self.inputs[t]:
-                        i.get_active_state().own_actions_tick_threaded()
+                        i.get_active_state().own_actions_tick()
             else:
                 for t in self.inputs:
                     for i in self.inputs[t]:
@@ -989,6 +1092,90 @@ class DeckController:
             kwargs={},
         ))
 
+    def prepare_full_layout_background_cache(self, page: "Page"):
+        if page is not self.active_page:
+            return
+        if self.background.video is None:
+            return
+        self.background.video.ensure_full_layout_native_cache(page)
+
+    def _maybe_start_background_video_cache_warmup(self) -> None:
+        if self._background_video_warmup_started:
+            return
+        if not gl.argparser.parse_args().daemon_only:
+            return
+        perf = gl.settings_manager.get_app_settings().get("performance", {})
+        if not bool(perf.get("background-pre-render-native", False)):
+            return
+        self._background_video_warmup_started = True
+        self._background_video_warmup_thread = Thread(
+            target=self._warm_background_video_caches_worker,
+            name=f"bg_video_cache_warmup_{self.safe_serial_number()}",
+            daemon=True,
+        )
+        self._background_video_warmup_thread.start()
+
+    def _iter_warmable_background_video_paths(self) -> list[str]:
+        paths: list[str] = []
+        seen: set[str] = set()
+
+        deck_background = self.get_deck_settings().get("background", {})
+        deck_path = deck_background.get("media-path")
+        if isinstance(deck_path, str) and deck_path and is_video(deck_path):
+            abs_path = os.path.abspath(deck_path)
+            if abs_path not in seen:
+                seen.add(abs_path)
+                paths.append(abs_path)
+
+        for page_path in gl.page_manager.get_pages(add_custom_pages=True):
+            try:
+                with open(page_path, "r", encoding="utf-8") as f:
+                    page_dict = json.load(f)
+            except Exception:
+                continue
+            bg = page_dict.get("background", {})
+            media_path = bg.get("media-path")
+            if not isinstance(media_path, str) or not media_path:
+                continue
+            if not is_video(media_path):
+                continue
+            abs_path = os.path.abspath(media_path)
+            if abs_path in seen:
+                continue
+            seen.add(abs_path)
+            paths.append(abs_path)
+
+        return paths
+
+    def _warm_background_video_caches_worker(self) -> None:
+        try:
+            time.sleep(2.0)
+            paths = self._iter_warmable_background_video_paths()
+            if not paths:
+                log.info("Background video cache warmup: no video backgrounds found")
+                return
+            log.info(f"Background video cache warmup started: {len(paths)} unique video(s)")
+            for idx, video_path in enumerate(paths, start=1):
+                if not self.get_alive():
+                    return
+                while True:
+                    active_bg_video = self.background.video
+                    if active_bg_video is None or active_bg_video.page is not self.active_page:
+                        break
+                    time.sleep(1.0)
+                if not os.path.isfile(video_path):
+                    continue
+                try:
+                    log.info(f"Background video cache warmup [{idx}/{len(paths)}]: {os.path.basename(video_path)}")
+                    cache = BackgroundVideoCache(video_path, deck_controller=self)
+                    cache.close()
+                except Exception as e:
+                    log.warning(f"Background video cache warmup failed for '{video_path}': {e}")
+                time.sleep(0.25)
+            log.info("Background video cache warmup finished")
+        except Exception as e:
+            log.warning(f"Background video cache warmup worker failed: {e}")
+
     def delete(self):
         if hasattr(self, "active_page"):
             if self.active_page is not None:
@@ -1086,6 +1273,73 @@ class Background:
                 del tile
         del old_tiles
 
+    def _get_native_disk_cache_blocking_keys(self) -> list[int]:
+        video = self.video
+        if video is None:
+            return []
+        if video.page is not self.deck_controller.active_page:
+            return []
+        if not gl.argparser.parse_args().daemon_only:
+            return []
+
+        ui_mapped = recursive_hasattr(gl, "app.main_win.get_mapped") and gl.app.main_win.get_mapped()
+        if ui_mapped:
+            return []
+
+        if not video.has_complete_native_disk_cache():
+            return []
+
+        blocking_keys: list[int] = []
+        for key in self.deck_controller.inputs[Input.Key]:
+            controller_key = cast("ControllerKey", key)
+            if not controller_key._can_use_background_video_fast_path():
+                blocking_keys.append(controller_key.index)
+
+        return blocking_keys
+
+    def _get_native_disk_cache_blocking_info(self) -> dict[int, str]:
+        info: dict[int, str] = {}
+        video = self.video
+        if video is None or video.page is not self.deck_controller.active_page:
+            return info
+        for key in self.deck_controller.inputs[Input.Key]:
+            controller_key = cast("ControllerKey", key)
+            reason = controller_key._background_video_fast_path_block_reason()
+            if reason is not None:
+                info[controller_key.index] = reason
+        return info
+
+    def can_use_native_disk_cache_only_path(self) -> bool:
+        return len(self._get_native_disk_cache_blocking_keys()) == 0
+
+    def get_native_disk_cache_playback_mode(self) -> tuple[str, list[int], dict[int, str]]:
+        blocking_keys = self._get_native_disk_cache_blocking_keys()
+        if self.video is None or not self.video.has_complete_native_disk_cache():
+            return "disabled", [], {}
+        if not blocking_keys:
+            return "native-only", [], {}
+        return "native-mixed", blocking_keys, self._get_native_disk_cache_blocking_info()
+
+    def update_tiles_for_keys(self, key_indices: list[int]) -> None:
+        if not key_indices:
+            return
+        if self.image is not None:
+            return self.update_tiles()
+        if self.video is None:
+            return
+
+        if not self.tiles or len(self.tiles) != self.deck_controller.deck.key_count():
+            self.tiles = [None for _ in range(self.deck_controller.deck.key_count())]
+
+        new_tiles = self.video.get_current_tiles_for_keys(key_indices)
+        for key_index in key_indices:
+            if key_index < 0 or key_index >= len(self.tiles):
+                continue
+            old_tile = self.tiles[key_index]
+            if old_tile is not None:
+                old_tile.close()
+            self.tiles[key_index] = new_tiles.get(key_index)
+
 class BackgroundImage:
     def __init__(self, deck_controller: DeckController, image: Image) -> None:
         self.deck_controller = deck_controller
@@ -1164,16 +1418,564 @@ class BackgroundVideo(BackgroundVideoCache):
         self.page: Page = self.deck_controller.active_page
 
         self.active_frame: int = -1
+        self._full_layout_native_cache: list[list[bytes]] | None = None
+        self._full_layout_native_cache_key: str | None = None
+        self._full_layout_disk_cache_version = 2
+        self._full_layout_dynamic_key_indices: list[int] = []
+        self._full_layout_cached_key_indices: list[int] = []
+        self._full_layout_dynamic_background_tiles: list[dict[int, Image.Image]] | None = None
+        self._full_layout_dynamic_background_tiles_key: str | None = None
+        self._full_layout_dynamic_bg_disk_cache_version = 1
 
         super().__init__(video_path, deck_controller=deck_controller)
+        self._restore_shared_frame_position()
+
+    def advance_frame(self) -> int:
+        if self.n_frames <= 0:
+            self.active_frame = -1
+            return self.active_frame
+
+        next_frame = self.active_frame + 1
+        if next_frame >= self.n_frames:
+            if self.loop:
+                next_frame = 0
+            else:
+                next_frame = self.n_frames - 1
+        self.active_frame = next_frame
+        self._persist_shared_frame_position()
+        return self.active_frame
+
+    def _persist_shared_frame_position(self) -> None:
+        if getattr(self, "video_md5", None) is None:
+            return
+        if self.active_frame < 0:
+            return
+        self.deck_controller._shared_background_video_frame_by_hash[self.video_md5] = int(self.active_frame)
+
+    def _restore_shared_frame_position(self) -> None:
+        if getattr(self, "video_md5", None) is None:
+            return
+        saved = self.deck_controller._shared_background_video_frame_by_hash.get(self.video_md5)
+        if saved is None:
+            return
+        if self.n_frames <= 0:
+            self.active_frame = int(saved)
+            return
+        self.active_frame = int(saved) % self.n_frames
+
+    def hint_native_prefetch(self) -> None:
+        if self.active_frame < 0:
+            return
+        self.prefetch_native_frames(self.active_frame)
+
+    def has_complete_native_disk_cache(self) -> bool:
+        return self._native_disk_cache_complete()
+
+    def _full_layout_cache_enabled(self) -> bool:
+        perf = gl.settings_manager.get_app_settings().get("performance", {})
+        if "background-pre-render-full-layout-native" in perf:
+            return bool(perf.get("background-pre-render-full-layout-native", False))
+        return bool(perf.get("background-pre-render-native", False))
+
+    def _full_layout_cache_key_for_page(self, page: "Page") -> str:
+        page_sig = os.path.abspath(page.json_path)
+        return f"{page_sig}|video={self.video_md5}|rot={int(self.deck_controller.deck.get_rotation())}"
+
+    def _full_layout_disk_cache_paths(self, page: "Page") -> tuple[str, str, str]:
+        cache_key = self._full_layout_cache_key_for_page(page)
+        cache_hash = hashlib.md5(cache_key.encode("utf-8")).hexdigest()
+        layout = self.deck_controller.deck.key_layout()
+        layout_str = f"{layout[0]}x{layout[1]}"
+        cache_dir = os.path.join(
+            FULL_LAYOUT_NATIVE_CACHE_ROOT,
+            layout_str,
+            f"{self.video_md5}_rot{int(self.deck_controller.deck.get_rotation())}",
+            cache_hash,
+        )
+        return (
+            os.path.join(cache_dir, "manifest.json"),
+            os.path.join(cache_dir, "frames.raw"),
+            os.path.join(cache_dir, "frames.idx"),
+        )
+
+    def _full_layout_dynamic_bg_disk_cache_paths(self, page: "Page") -> tuple[str, str, str]:
+        manifest_path, _, _ = self._full_layout_disk_cache_paths(page)
+        cache_dir = os.path.dirname(manifest_path)
+        return (
+            os.path.join(cache_dir, "dynamic_bg_manifest.json"),
+            os.path.join(cache_dir, "dynamic_bg_frames.raw"),
+            os.path.join(cache_dir, "dynamic_bg_frames.idx"),
+        )
+
+    def _full_layout_decode_frame_payload(self, payload: bytes) -> list[bytes]:
+        key_count = self.deck_controller.deck.key_count()
+        if key_count <= 0:
+            return []
+        header_len = key_count * 4
+        if len(payload) < header_len:
+            raise ValueError(f"full-layout payload too small: {len(payload)} < {header_len}")
+        lengths = struct.unpack(f"<{key_count}I", payload[:header_len])
+        body = payload[header_len:]
+        expected = sum(lengths)
+        if len(body) != expected:
+            raise ValueError(f"full-layout payload body mismatch: got {len(body)}, expected {expected}")
+        out: list[bytes] = []
+        pos = 0
+        for tile_len in lengths:
+            out.append(body[pos:pos + tile_len])
+            pos += tile_len
+        return out
+
+    def _dynamic_bg_tile_size(self) -> tuple[int, int]:
+        return tuple(self.deck_controller.get_key_image_size())
+
+    def _full_layout_disk_cache_complete(self, page: "Page") -> bool:
+        manifest_path, raw_path, idx_path = self._full_layout_disk_cache_paths(page)
+        if not (os.path.isfile(manifest_path) and os.path.isfile(raw_path) and os.path.isfile(idx_path)):
+            log.debug(f"Full-layout disk cache miss for page '{page.get_name()}': missing files")
+            return False
+        try:
+            with open(manifest_path, "r", encoding="utf-8") as f:
+                manifest = json.load(f)
+        except Exception as e:
+            log.debug(f"Full-layout disk cache miss for page '{page.get_name()}': manifest read failed ({e})")
+            return False
+        if int(manifest.get("version", -1)) != self._full_layout_disk_cache_version:
+            log.debug(f"Full-layout disk cache miss for page '{page.get_name()}': version mismatch")
+            return False
+        if manifest.get("cache_key") != self._full_layout_cache_key_for_page(page):
+            log.debug(f"Full-layout disk cache miss for page '{page.get_name()}': cache key mismatch")
+            return False
+        if int(manifest.get("n_frames", -1)) != int(self.n_frames):
+            log.debug(f"Full-layout disk cache miss for page '{page.get_name()}': frame count mismatch (manifest={manifest.get('n_frames')} current={self.n_frames})")
+            return False
+        if int(manifest.get("key_count", -1)) != int(self.deck_controller.deck.key_count()):
+            log.debug(f"Full-layout disk cache miss for page '{page.get_name()}': key count mismatch")
+            return False
+        cached_keys = manifest.get("cached_key_indices", [])
+        if not isinstance(cached_keys, list):
+            log.debug(f"Full-layout disk cache miss for page '{page.get_name()}': cached_key_indices invalid")
+            return False
+        if not bool(manifest.get("complete", False)):
+            log.debug(f"Full-layout disk cache miss for page '{page.get_name()}': manifest not complete")
+            return False
+        return True
+
+    def _clear_full_layout_dynamic_background_tiles(self) -> None:
+        if self._full_layout_dynamic_background_tiles is None:
+            return
+        for frame_tiles in self._full_layout_dynamic_background_tiles:
+            for tile in frame_tiles.values():
+                try:
+                    tile.close()
+                except Exception:
+                    pass
+        self._full_layout_dynamic_background_tiles = None
+        self._full_layout_dynamic_background_tiles_key = None
+
+    def _full_layout_dynamic_bg_disk_cache_complete(self, page: "Page") -> bool:
+        if not self._full_layout_dynamic_key_indices:
+            return False
+        manifest_path, raw_path, idx_path = self._full_layout_dynamic_bg_disk_cache_paths(page)
+        if not (os.path.isfile(manifest_path) and os.path.isfile(raw_path) and os.path.isfile(idx_path)):
+            return False
+        try:
+            with open(manifest_path, "r", encoding="utf-8") as f:
+                manifest = json.load(f)
+        except Exception:
+            return False
+        if int(manifest.get("version", -1)) != self._full_layout_dynamic_bg_disk_cache_version:
+            return False
+        if manifest.get("cache_key") != self._full_layout_cache_key_for_page(page):
+            return False
+        if int(manifest.get("n_frames", -1)) != int(self.n_frames):
+            return False
+        if [int(i) for i in manifest.get("dynamic_key_indices", [])] != [int(i) for i in self._full_layout_dynamic_key_indices]:
+            return False
+        tile_size = manifest.get("tile_size", [])
+        if list(tile_size) != list(self._dynamic_bg_tile_size()):
+            return False
+        if not bool(manifest.get("complete", False)):
+            return False
+        return True
+
+    def _load_full_layout_dynamic_background_tiles_from_disk(self, page: "Page") -> bool:
+        if not self._full_layout_dynamic_bg_disk_cache_complete(page):
+            return False
+        manifest_path, raw_path, idx_path = self._full_layout_dynamic_bg_disk_cache_paths(page)
+        key_indices = list(self._full_layout_dynamic_key_indices)
+        key_count = len(key_indices)
+        if key_count == 0:
+            return False
+        key_w, key_h = self._dynamic_bg_tile_size()
+        tile_bytes = key_w * key_h * 4
+        try:
+            with open(idx_path, "rb") as f:
+                idx_data = f.read()
+            rec_size = struct.calcsize("<QI")
+            if len(idx_data) % rec_size != 0:
+                raise ValueError("invalid dynamic bg index size")
+            entries = [struct.unpack_from("<QI", idx_data, off) for off in range(0, len(idx_data), rec_size)]
+            frames: list[dict[int, Image.Image]] = []
+            with open(raw_path, "rb") as f:
+                for offset, frame_len in entries:
+                    f.seek(offset)
+                    payload = f.read(frame_len)
+                    if len(payload) != frame_len:
+                        raise ValueError("short read in dynamic bg cache")
+                    expected_len = key_count * tile_bytes
+                    if frame_len != expected_len:
+                        raise ValueError(f"dynamic bg frame size mismatch: got {frame_len}, expected {expected_len}")
+                    frame_tiles: dict[int, Image.Image] = {}
+                    pos = 0
+                    for key_index in key_indices:
+                        raw_tile = payload[pos:pos + tile_bytes]
+                        pos += tile_bytes
+                        frame_tiles[key_index] = Image.frombytes("RGBA", (key_w, key_h), raw_tile)
+                    frames.append(frame_tiles)
+            self._clear_full_layout_dynamic_background_tiles()
+            self._full_layout_dynamic_background_tiles = frames
+            self._full_layout_dynamic_background_tiles_key = self._full_layout_cache_key_for_page(page)
+            log.info(f"Loaded dynamic background tile cache from disk: page={page.get_name()} frames={len(frames)}")
+            return True
+        except Exception as e:
+            log.warning(f"Failed to load dynamic background tile cache from disk for page '{page.get_name()}': {e}")
+            return False
+
+    def _save_full_layout_dynamic_background_tiles_to_disk(self, page: "Page", frames: list[dict[int, Image.Image]]) -> None:
+        if not self._full_layout_dynamic_key_indices:
+            return
+        manifest_path, raw_path, idx_path = self._full_layout_dynamic_bg_disk_cache_paths(page)
+        cache_dir = os.path.dirname(manifest_path)
+        os.makedirs(cache_dir, exist_ok=True)
+        raw_tmp = f"{raw_path}.tmp"
+        idx_tmp = f"{idx_path}.tmp"
+        manifest_tmp = f"{manifest_path}.tmp"
+        key_indices = list(self._full_layout_dynamic_key_indices)
+        key_w, key_h = self._dynamic_bg_tile_size()
+        try:
+            entries: list[tuple[int, int]] = []
+            with open(raw_tmp, "wb") as raw_f:
+                for frame_tiles in frames:
+                    offset = raw_f.tell()
+                    for key_index in key_indices:
+                        tile = frame_tiles.get(key_index)
+                        if tile is None:
+                            tile_rgba = Image.new("RGBA", (key_w, key_h), (0, 0, 0, 0))
+                        elif tile.mode != "RGBA":
+                            tile_rgba = tile.convert("RGBA")
+                        else:
+                            tile_rgba = tile
+                        raw_f.write(tile_rgba.tobytes())
+                        if tile_rgba is not tile and tile_rgba is not None:
+                            tile_rgba.close()
+                    frame_len = raw_f.tell() - offset
+                    entries.append((offset, frame_len))
+            with open(idx_tmp, "wb") as idx_f:
+                for offset, frame_len in entries:
+                    idx_f.write(struct.pack("<QI", offset, frame_len))
+            manifest = {
+                "version": self._full_layout_dynamic_bg_disk_cache_version,
+                "cache_key": self._full_layout_cache_key_for_page(page),
+                "n_frames": len(frames),
+                "dynamic_key_indices": key_indices,
+                "tile_size": [key_w, key_h],
+                "mode": "RGBA",
+                "complete": True,
+            }
+            with open(manifest_tmp, "w", encoding="utf-8") as f:
+                json.dump(manifest, f, indent=2)
+            os.replace(raw_tmp, raw_path)
+            os.replace(idx_tmp, idx_path)
+            os.replace(manifest_tmp, manifest_path)
+            log.info(f"Saved dynamic background tile cache to disk: page={page.get_name()} frames={len(frames)}")
+        except Exception as e:
+            log.warning(f"Failed to save dynamic background tile cache to disk for page '{page.get_name()}': {e}")
+            for tmp_path in (raw_tmp, idx_tmp, manifest_tmp):
+                try:
+                    if os.path.exists(tmp_path):
+                        os.remove(tmp_path)
+                except OSError:
+                    pass
+
+    def _load_full_layout_native_cache_from_disk(self, page: "Page") -> bool:
+        if not self._full_layout_disk_cache_complete(page):
+            return False
+        manifest_path, raw_path, idx_path = self._full_layout_disk_cache_paths(page)
+        try:
+            with open(idx_path, "rb") as f:
+                idx_data = f.read()
+            rec_size = struct.calcsize("<QI")
+            if len(idx_data) % rec_size != 0:
+                raise ValueError("invalid full-layout index size")
+            entries = [
+                struct.unpack_from("<QI", idx_data, off)
+                for off in range(0, len(idx_data), rec_size)
+            ]
+            with open(raw_path, "rb") as f:
+                frames: list[list[bytes]] = []
+                for offset, frame_len in entries:
+                    f.seek(offset)
+                    payload = f.read(frame_len)
+                    if len(payload) != frame_len:
+                        raise ValueError("short read in full-layout raw cache")
+                    frames.append(self._full_layout_decode_frame_payload(payload))
+            self._full_layout_native_cache = frames
+            self._full_layout_native_cache_key = self._full_layout_cache_key_for_page(page)
+            with open(manifest_path, "r", encoding="utf-8") as f:
+                manifest = json.load(f)
+            self._full_layout_cached_key_indices = [int(i) for i in manifest.get("cached_key_indices", [])]
+            self._full_layout_dynamic_key_indices = [int(i) for i in manifest.get("dynamic_key_indices", [])]
+            self._clear_full_layout_dynamic_background_tiles()
+            log.info(f"Loaded full-layout native cache from disk: page={page.get_name()} frames={len(frames)}")
+            return True
+        except Exception as e:
+            log.warning(f"Failed to load full-layout native cache from disk for page '{page.get_name()}': {e}")
+            return False
+
+    def _save_full_layout_native_cache_to_disk(self, page: "Page", frames: list[list[bytes]]) -> None:
+        manifest_path, raw_path, idx_path = self._full_layout_disk_cache_paths(page)
+        cache_dir = os.path.dirname(manifest_path)
+        os.makedirs(cache_dir, exist_ok=True)
+        raw_tmp = f"{raw_path}.tmp"
+        idx_tmp = f"{idx_path}.tmp"
+        manifest_tmp = f"{manifest_path}.tmp"
+        try:
+            entries: list[tuple[int, int]] = []
+            with open(raw_tmp, "wb") as raw_f:
+                for frame_native in frames:
+                    lengths = [len(tile) for tile in frame_native]
+                    payload = struct.pack(f"<{len(lengths)}I", *lengths) + b"".join(frame_native)
+                    offset = raw_f.tell()
+                    raw_f.write(payload)
+                    entries.append((offset, len(payload)))
+            with open(idx_tmp, "wb") as idx_f:
+                for offset, frame_len in entries:
+                    idx_f.write(struct.pack("<QI", offset, frame_len))
+            manifest = {
+                "version": self._full_layout_disk_cache_version,
+                "cache_key": self._full_layout_cache_key_for_page(page),
+                "video_md5": self.video_md5,
+                "page_json_path": page.json_path,
+                "n_frames": len(frames),
+                "key_count": self.deck_controller.deck.key_count(),
+                "rotation": int(self.deck_controller.deck.get_rotation()),
+                "cached_key_indices": list(self._full_layout_cached_key_indices),
+                "dynamic_key_indices": list(self._full_layout_dynamic_key_indices),
+                "compression": "none",
+                "payload_format": "u32_lengths+concat",
+                "complete": True,
+            }
+            with open(manifest_tmp, "w", encoding="utf-8") as f:
+                json.dump(manifest, f, indent=2)
+            os.replace(raw_tmp, raw_path)
+            os.replace(idx_tmp, idx_path)
+            os.replace(manifest_tmp, manifest_path)
+            log.info(f"Saved full-layout native cache to disk: page={page.get_name()} frames={len(frames)}")
+        except Exception as e:
+            log.warning(f"Failed to save full-layout native cache to disk for page '{page.get_name()}': {e}")
+            for tmp_path in (raw_tmp, idx_tmp, manifest_tmp):
+                try:
+                    if os.path.exists(tmp_path):
+                        os.remove(tmp_path)
+                except OSError:
+                    pass
+
+    def get_full_layout_cache_blockers(self, page: "Page") -> dict[str, object]:
+        blockers: dict[str, object] = {}
+        if not self._full_layout_cache_enabled():
+            blockers["_mode"] = "setting-disabled"
+            return blockers
+        if page is None or page is not self.deck_controller.active_page:
+            blockers["_page"] = "page-not-active"
+            return blockers
+        if self.page is not self.deck_controller.active_page:
+            blockers["_background"] = "background-page-mismatch"
+            return blockers
+        if self.n_frames <= 0:
+            blockers["_video"] = "no-frames"
+            return blockers
+        if self.deck_controller.screen_saver.showing:
+            blockers["_screensaver"] = "showing"
+            return blockers
+
+        for key in self.deck_controller.inputs[Input.Key]:
+            controller_key = cast("ControllerKey", key)
+            reason = controller_key._full_layout_video_cache_block_reason()
+            if reason is not None:
+                blockers[str(controller_key.index)] = reason
+        return blockers
+
+    def _ensure_full_layout_dynamic_background_tiles(self, page: "Page") -> bool:
+        if not self._full_layout_dynamic_key_indices:
+            self._clear_full_layout_dynamic_background_tiles()
+            return True
+        cache_key = self._full_layout_cache_key_for_page(page)
+        if self._full_layout_dynamic_background_tiles is not None and self._full_layout_dynamic_background_tiles_key == cache_key:
+            return True
+        if self._load_full_layout_dynamic_background_tiles_from_disk(page):
+            return True
+
+        old_active_frame = self.active_frame
+        old_tiles = self.deck_controller.background.tiles
+        target = int(self.n_frames)
+        built: list[dict[int, Image.Image]] = []
+        log.info(f"Building dynamic background tile cache for full-layout playback: keys={self._full_layout_dynamic_key_indices} frames={target}")
+        try:
+            for frame_index in range(target):
+                if self._closed:
+                    return False
+                self.active_frame = frame_index
+                frame_tiles = self.get_tiles_for_keys(frame_index, self._full_layout_dynamic_key_indices)
+                built.append(frame_tiles)
+                if frame_index > 0 and frame_index % 120 == 0:
+                    log.info(f"Dynamic background tile cache progress: {frame_index}/{target}")
+        finally:
+            self.active_frame = old_active_frame
+            self._persist_shared_frame_position()
+            self.deck_controller.background.tiles = old_tiles
+
+        self._clear_full_layout_dynamic_background_tiles()
+        self._full_layout_dynamic_background_tiles = built
+        self._full_layout_dynamic_background_tiles_key = cache_key
+        log.info(f"Finished dynamic background tile cache: {len(built)} frame(s)")
+        self._save_full_layout_dynamic_background_tiles_to_disk(page, built)
+        return True
+
+    def ensure_full_layout_native_cache(self, page: "Page") -> bool:
+        blockers = self.get_full_layout_cache_blockers(page)
+        hard_blockers = {k: v for k, v in blockers.items() if str(k).startswith("_")}
+        dynamic_key_map = {int(k): v for k, v in blockers.items() if not str(k).startswith("_")}
+        if hard_blockers:
+            log.info(f"Full-layout native cache disabled for page '{page.get_name()}': {hard_blockers}")
+            self._full_layout_native_cache = None
+            self._full_layout_native_cache_key = None
+            self._full_layout_dynamic_key_indices = []
+            self._full_layout_cached_key_indices = []
+            self._clear_full_layout_dynamic_background_tiles()
+            return False
+
+        cache_key = self._full_layout_cache_key_for_page(page)
+        if self._full_layout_native_cache is not None and self._full_layout_native_cache_key == cache_key:
+            log.info("Full-layout native cache already built for active page")
+            return self._ensure_full_layout_dynamic_background_tiles(page)
+        if self._load_full_layout_native_cache_from_disk(page):
+            return self._ensure_full_layout_dynamic_background_tiles(page)
+
+        old_active_frame = self.active_frame
+        old_tiles = self.deck_controller.background.tiles
+        target = int(self.n_frames)
+        built_cache: list[list[bytes]] = []
+        rotation = self.deck_controller.deck.get_rotation()
+        self._full_layout_dynamic_key_indices = sorted(dynamic_key_map.keys())
+        all_key_indices = list(range(self.deck_controller.deck.key_count()))
+        dynamic_key_set = set(self._full_layout_dynamic_key_indices)
+        self._full_layout_cached_key_indices = [i for i in all_key_indices if i not in dynamic_key_set]
+        if not self._full_layout_cached_key_indices:
+            log.info(f"Full-layout native cache disabled for page '{page.get_name()}': no static keys to cache; dynamic={dynamic_key_map}")
+            self._full_layout_native_cache = None
+            self._full_layout_native_cache_key = None
+            return False
+        log.info(f"Building full-layout native cache before playback: page={page.get_name()} frames={target} static_keys={len(self._full_layout_cached_key_indices)} dynamic_keys={len(self._full_layout_dynamic_key_indices)}")
+        if dynamic_key_map:
+            log.info(f"Full-layout native cache dynamic keys (live-rendered): {dynamic_key_map}")
+        try:
+            for frame_index in range(target):
+                if self._closed:
+                    return False
+                self.active_frame = frame_index
+                self.deck_controller.background.tiles = self.get_tiles(frame_index)
+
+                frame_native: list[bytes] = [b"" for _ in range(self.deck_controller.deck.key_count())]
+                for key in self.deck_controller.inputs[Input.Key]:
+                    controller_key = cast("ControllerKey", key)
+                    if controller_key.index in dynamic_key_set:
+                        continue
+                    image = controller_key.get_current_image()
+                    if image.mode == "RGBA":
+                        rgb_background = Image.new("RGB", image.size, (0, 0, 0))
+                        rgb_background.paste(image, (0, 0), image)
+                        rgb_image = rgb_background.rotate(rotation)
+                    else:
+                        rgb_image = image.convert("RGB").rotate(rotation)
+                    frame_native[controller_key.index] = PILHelper.to_native_key_format(self.deck_controller.deck, rgb_image)
+                    rgb_image.close()
+                    image.close()
+
+                built_cache.append(frame_native)
+                if frame_index > 0 and frame_index % 60 == 0:
+                    log.info(f"Full-layout native cache progress: {frame_index}/{target}")
+        finally:
+            self.active_frame = old_active_frame
+            self._persist_shared_frame_position()
+            self.deck_controller.background.tiles = old_tiles
+
+        self._full_layout_native_cache = built_cache
+        self._full_layout_native_cache_key = cache_key
+        log.info(f"Finished full-layout native cache: {len(built_cache)} frame(s)")
+        self._save_full_layout_native_cache_to_disk(page, built_cache)
+        return self._ensure_full_layout_dynamic_background_tiles(page)
+
+    def can_stream_full_layout_native_cache(self, page: "Page") -> bool:
+        if not gl.argparser.parse_args().daemon_only:
+            return False
+        ui_mapped = recursive_hasattr(gl, "app.main_win.get_mapped") and gl.app.main_win.get_mapped()
+        if ui_mapped:
+            return False
+        if page is None or page is not self.deck_controller.active_page:
+            return False
+        if self._full_layout_native_cache is None:
+            return False
+        if self._full_layout_native_cache_key != self._full_layout_cache_key_for_page(page):
+            return False
+        return len(self._full_layout_native_cache) > 0
+
+    def get_current_full_layout_native_frame(self, page: "Page") -> list[bytes]:
+        if not self.can_stream_full_layout_native_cache(page):
+            return []
+        return self._full_layout_native_cache[self.active_frame]
+
+    def get_full_layout_dynamic_key_indices(self) -> list[int]:
+        return list(self._full_layout_dynamic_key_indices)
+
+    def get_full_layout_runtime_dynamic_key_indices(self) -> list[int]:
+        runtime_dynamic: list[int] = []
+        for key in self.deck_controller.inputs[Input.Key]:
+            controller_key = cast("ControllerKey", key)
+            if controller_key._full_layout_video_runtime_dynamic_reason() is not None:
+                runtime_dynamic.append(controller_key.index)
+        return runtime_dynamic
+
+    def apply_current_dynamic_background_tiles_to_background(self, background: "Background") -> bool:
+        if self.active_frame < 0:
+            return False
+        if not self._full_layout_dynamic_key_indices:
+            return True
+        if self._full_layout_dynamic_background_tiles is None:
+            return False
+        if self.active_frame >= len(self._full_layout_dynamic_background_tiles):
+            return False
+        frame_tiles = self._full_layout_dynamic_background_tiles[self.active_frame]
+        if not background.tiles or len(background.tiles) != self.deck_controller.deck.key_count():
+            background.tiles = [None for _ in range(self.deck_controller.deck.key_count())]
+        for key_index in self._full_layout_dynamic_key_indices:
+            new_tile = frame_tiles.get(key_index)
+            if new_tile is None:
+                continue
+            old_tile = background.tiles[key_index]
+            if old_tile is not None:
+                old_tile.close()
+            background.tiles[key_index] = new_tile.copy()
+        return True
+
+    def get_current_tiles_for_keys(self, key_indices: list[int]) -> dict[int, Image.Image]:
+        if self.active_frame < 0:
+            return {}
+        return self.get_tiles_for_keys(self.active_frame, key_indices)
 
     def get_next_tiles(self) -> list[Image.Image]:
         # return [self.deck_controller.generate_alpha_key() for _ in range(self.deck_controller.deck.key_count())]
-        self.active_frame += 1
-
-        if self.active_frame >= self.n_frames:
-            if self.loop:
-                self.active_frame = 0
+        self.advance_frame()
 
         tiles =  self.get_tiles(self.active_frame)
         try:
@@ -1193,11 +1995,7 @@ class BackgroundVideo(BackgroundVideoCache):
         return tiles
 
     def get_next_frame(self) -> Image.Image:
-        self.active_frame += 1
-
-        if self.active_frame >= self.n_frames:
-            if self.loop:
-                self.active_frame = 0
+        self.advance_frame()
         
         return self.get_frame(self.active_frame)
 
@@ -2122,6 +2920,7 @@ class ControllerKey(ControllerInput):
         self.press_state: bool = self.deck_controller.deck.key_states()[self.index]
 
         self.down_start_time: float = None
+        self._last_background_video_frame_tick: int = -1
 
     def on_hold_timer_end(self):
         state = self.get_active_state()
@@ -2165,9 +2964,11 @@ class ControllerKey(ControllerInput):
                     self.deck_controller.media_player.add_image_task(self.index, native_image)
                 del rgb_image
 
-            background_tile_for_ui = self.deck_controller.background.tiles[self.index]
-            if background_tile_for_ui is not None:
-                self.set_ui_key_image(background_tile_for_ui.copy())
+            background_tiles = self.deck_controller.background.tiles
+            if background_tiles and self.index < len(background_tiles):
+                background_tile_for_ui = background_tiles[self.index]
+                if background_tile_for_ui is not None:
+                    self.set_ui_key_image(background_tile_for_ui.copy())
             return
 
         image = self.get_current_image()
@@ -2212,6 +3013,62 @@ class ControllerKey(ControllerInput):
 
         return True
 
+    def _background_video_fast_path_block_reason(self) -> str | None:
+        state = self.get_active_state()
+
+        bg_video = self.deck_controller.background.video
+        if bg_video is None:
+            return "no-background-video"
+        if bg_video.page is not self.deck_controller.active_page:
+            return "background-video-page-mismatch"
+        if self.is_pressed():
+            return "pressed-state"
+        if state._overlay:
+            return "overlay"
+        if state.key_image is not None:
+            return "key-image"
+        if state.key_video is not None:
+            return "key-video"
+        if state.label_manager.has_any_text():
+            return "label-text"
+        if self.has_unavailable_action() and not self.deck_controller.screen_saver.showing:
+            return "unavailable-action"
+
+        background_color = state.background_manager.get_composed_color()
+        if isinstance(background_color, (list, tuple)) and len(background_color) >= 4 and background_color[3] > 0:
+            return "background-color-alpha"
+
+        return None
+
+    def _full_layout_video_cache_block_reason(self) -> str | None:
+        state = self.get_active_state()
+        bg_video = self.deck_controller.background.video
+        if bg_video is None:
+            return "no-background-video"
+        if bg_video.page is not self.deck_controller.active_page:
+            return "background-video-page-mismatch"
+        if state.key_video is not None:
+            return "key-video"
+        if state.label_manager.get_has_scroll_labels():
+            return "scroll-label"
+        for action in state.get_own_actions():
+            if not isinstance(action, ActionCore):
+                continue
+            try:
+                if action.__class__.on_tick is not ActionCore.on_tick:
+                    return "action-on_tick"
+            except Exception:
+                return "action-dynamic-unknown"
+        return None
+
+    def _full_layout_video_runtime_dynamic_reason(self) -> str | None:
+        state = self.get_active_state()
+        if self.is_pressed():
+            return "pressed-state"
+        if state._overlay:
+            return "overlay"
+        return None
+
     def get_active_state(self) -> "ControllerKeyState":
         return super().get_active_state()
 
@@ -2219,8 +3076,20 @@ class ControllerKey(ControllerInput):
         self.media_ticks += 1
 
         state = self.get_active_state()
-        if not any([state.key_video, self.deck_controller.background.video, state.label_manager.get_has_scroll_labels()]):
+        has_key_video = state.key_video is not None
+        has_scroll_labels = state.label_manager.get_has_scroll_labels()
+        background_video = self.deck_controller.background.video
+        has_background_video = background_video is not None and background_video.page is self.deck_controller.active_page
+
+        if not any([has_key_video, has_background_video, has_scroll_labels]):
             return
+
+        if has_background_video and not has_key_video and not has_scroll_labels and self._can_use_background_video_fast_path():
+            if background_video.active_frame == self._last_background_video_frame_tick:
+                return
+            self._last_background_video_frame_tick = background_video.active_frame
+        else:
+            self._last_background_video_frame_tick = -1
 
         self.update()
 
@@ -2491,8 +3360,13 @@ class ControllerKey(ControllerInput):
             return
         
         x, y = ControllerKey.Index_To_Coords(self.deck_controller.deck, self.index)
+        ui_mapped = recursive_hasattr(gl, "app.main_win.get_mapped") and gl.app.main_win.get_mapped()
 
-        if self.deck_controller.get_own_key_grid() is None or not recursive_hasattr(gl, "app.main_win.get_mapped") or not gl.app.main_win.get_mapped():
+        # In daemon-only mode with hidden UI, skip per-frame preview buffering.
+        if not ui_mapped and gl.argparser.parse_args().daemon_only:
+            return
+
+        if self.deck_controller.get_own_key_grid() is None or not ui_mapped:
             # Save to use later
             self.deck_controller.ui_image_changes_while_hidden[self.identifier] = image # The ui key coords are in reverse order
         else:

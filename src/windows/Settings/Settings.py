@@ -639,6 +639,12 @@ class PerformancePage(Adw.PreferencesPage):
         self.add(PerformancePageGroup(settings=settings))
 
 class PerformancePageGroup(Adw.PreferencesGroup):
+    VIDEO_BACKEND_CHOICES = [
+        ("auto", "Auto (recommended)"),
+        ("opencv", "OpenCV (CPU)"),
+        ("gstreamer", "GStreamer (experimental)"),
+    ]
+
     def __init__(self, settings: Settings):
         self.settings = settings
         super().__init__(title=gl.lm.get("settings.performance.header"))
@@ -654,16 +660,56 @@ class PerformancePageGroup(Adw.PreferencesGroup):
                                           tooltip_text=gl.lm.get("settings.performance.cache-videos.tooltip"))
         self.add(self.cache_videos)
 
+        self.video_backend_row = Adw.ComboRow(
+            title="Video render backend",
+            subtitle="Switch decoder backend. New media loads apply immediately."
+        )
+        self.video_backend_model = Gtk.StringList.new([])
+        for _, label in self.VIDEO_BACKEND_CHOICES:
+            self.video_backend_model.append(label)
+        self.video_backend_row.set_model(self.video_backend_model)
+        self.add(self.video_backend_row)
+
+        self.prefer_gpu_decode = Adw.SwitchRow(
+            title="Prefer GPU decode",
+            subtitle="Best-effort hardware decode hint for supported backends.",
+            active=False,
+        )
+        self.add(self.prefer_gpu_decode)
+
+        self.pre_render_native_background = Adw.SwitchRow(
+            title="Pre-render native background frames",
+            subtitle="Build compressed per-frame native key cache on disk before playback (one-time per video/layout/rotation).",
+            active=False,
+        )
+        self.add(self.pre_render_native_background)
+
         self.load_defaults()
 
         # Connect signals
         self.n_cached_pages.connect("changed", self.on_n_cached_pages_changed)
         self.cache_videos.connect("notify::active", self.on_cache_videos_toggled)
+        self.video_backend_row.connect("notify::selected", self.on_video_backend_changed)
+        self.prefer_gpu_decode.connect("notify::active", self.on_prefer_gpu_decode_toggled)
+        self.pre_render_native_background.connect("notify::active", self.on_pre_render_native_background_toggled)
 
     def load_defaults(self):
         settings = self.settings.settings_json
-        self.n_cached_pages.set_value(settings.get("performance", {}).get("n-cached-pages", 3))
-        self.cache_videos.set_active(settings.get("performance", {}).get("cache-videos", True))
+        performance_settings = settings.get("performance", {})
+
+        self.n_cached_pages.set_value(performance_settings.get("n-cached-pages", 3))
+        self.cache_videos.set_active(performance_settings.get("cache-videos", True))
+
+        backend_value = str(performance_settings.get("video-render-backend", "auto")).strip().lower()
+        selected_index = 0
+        for idx, (backend_id, _) in enumerate(self.VIDEO_BACKEND_CHOICES):
+            if backend_id == backend_value:
+                selected_index = idx
+                break
+        self.video_backend_row.set_selected(selected_index)
+
+        self.prefer_gpu_decode.set_active(bool(performance_settings.get("video-prefer-gpu-decode", False)))
+        self.pre_render_native_background.set_active(bool(performance_settings.get("background-pre-render-native", False)))
 
     def on_n_cached_pages_changed(self, *args):
         self.settings.settings_json.setdefault("performance", {})
@@ -680,6 +726,26 @@ class PerformancePageGroup(Adw.PreferencesGroup):
         self.settings.settings_json["performance"]["cache-videos"] = self.cache_videos.get_active()
 
         # Save
+        self.settings.save_json()
+
+    def on_video_backend_changed(self, *args):
+        self.settings.settings_json.setdefault("performance", {})
+        selected = int(self.video_backend_row.get_selected())
+        if 0 <= selected < len(self.VIDEO_BACKEND_CHOICES):
+            backend_id = self.VIDEO_BACKEND_CHOICES[selected][0]
+        else:
+            backend_id = "auto"
+        self.settings.settings_json["performance"]["video-render-backend"] = backend_id
+        self.settings.save_json()
+
+    def on_prefer_gpu_decode_toggled(self, *args):
+        self.settings.settings_json.setdefault("performance", {})
+        self.settings.settings_json["performance"]["video-prefer-gpu-decode"] = self.prefer_gpu_decode.get_active()
+        self.settings.save_json()
+
+    def on_pre_render_native_background_toggled(self, *args):
+        self.settings.settings_json.setdefault("performance", {})
+        self.settings.settings_json["performance"]["background-pre-render-native"] = self.pre_render_native_background.get_active()
         self.settings.save_json()
 
 
