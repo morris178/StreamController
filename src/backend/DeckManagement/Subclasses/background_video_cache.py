@@ -20,6 +20,8 @@ from src.backend.DeckManagement.Subclasses.video_backend import open_video_captu
 
 VID_CACHE = os.path.join(gl.DATA_PATH, "cache", "videos")
 os.makedirs(VID_CACHE, exist_ok=True)
+_VIDEO_HASH_CACHE: dict[tuple[str, int, int], str] = {}
+_VIDEO_HASH_CACHE_LOCK = threading.Lock()
 
 # Import typing
 from typing import TYPE_CHECKING
@@ -274,15 +276,16 @@ class BackgroundVideoCache:
         return {}
     
     def create_full_deck_sized_image(self, frame: Image.Image) -> Image.Image:
+        key_rows, key_cols = self.key_layout
         key_width, key_height = self.key_size
         spacing_x, spacing_y = self.spacing
-        key_width *= self.key_layout[0]
-        key_height *= self.key_layout[1]
+        key_width *= key_cols
+        key_height *= key_rows
 
         # Compute the total number of extra non-visible pixels that are obscured by
         # the bezel of the StreamDeck.
-        spacing_x *= self.key_layout[0] - 1
-        spacing_y *= self.key_layout[1] - 1
+        spacing_x *= key_cols - 1
+        spacing_y *= key_rows - 1
 
         # Compute final full deck image size, based on the number of buttons and
         # obscured pixels.
@@ -319,13 +322,30 @@ class BackgroundVideoCache:
         return segment
 
     def get_video_hash(self) -> str:
+        try:
+            stat = os.stat(self.video_path)
+            cache_key = (self.video_path, int(stat.st_mtime_ns), int(stat.st_size))
+        except Exception:
+            cache_key = None
+
+        if cache_key is not None:
+            with _VIDEO_HASH_CACHE_LOCK:
+                cached_hash = _VIDEO_HASH_CACHE.get(cache_key)
+            if cached_hash is not None:
+                return cached_hash
+
         sha1sum = hashlib.md5()
         with open(self.video_path, 'rb') as video:
             block = video.read(2**16)
             while len(block) != 0:
                 sha1sum.update(block)
                 block = video.read(2**16)
-            return sha1sum.hexdigest()
+            digest = sha1sum.hexdigest()
+
+        if cache_key is not None:
+            with _VIDEO_HASH_CACHE_LOCK:
+                _VIDEO_HASH_CACHE[cache_key] = digest
+        return digest
         
     def save_cache_threaded(self):
         t = threading.Thread(target=self.save_cache, name="save_video_cache")
@@ -370,10 +390,11 @@ class BackgroundVideoCache:
         try:
             with ibz2.open(cache_path, parallelization=os.cpu_count()) as f:
                 loaded_cache = pickle.load(f)
-            if self._closed:
-                return
-            self.cache = OrderedDict(sorted(loaded_cache.items(), key=lambda x: x[0]))
-            self._trim_cache_to_limit()
+            with self.lock:
+                if self._closed:
+                    return
+                self.cache = OrderedDict(sorted(loaded_cache.items(), key=lambda x: x[0]))
+                self._trim_cache_to_limit()
             del loaded_cache
             log.success(f"Loaded cache in {time.time() - _time:.2f} seconds")
         except Exception as e:
@@ -396,15 +417,9 @@ class BackgroundVideoCache:
         return True
 
     def _trim_cache_to_limit(self) -> None:
-        if self.cache is None:
-            return
-        if self.max_cached_frames <= 0:
-            return
-        while len(self.cache) > self.max_cached_frames:
-            _, stale_tiles = self.cache.popitem(last=False)
-            for tile in stale_tiles:
-                if tile is not None:
-                    tile.close()
+        # Disabled for legacy frame cache to preserve smooth/low-CPU looped
+        # background video playback behavior (full cache can become complete).
+        return
 
     def _trim_native_cache_to_limit(self) -> None:
         if self.native_cache is None:
