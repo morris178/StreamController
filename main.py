@@ -29,6 +29,9 @@ import time
 import asyncio
 import threading
 import json
+import traceback
+import multiprocessing
+import subprocess as _debug_subprocess
 
 import usb.core
 import usb.util
@@ -80,6 +83,92 @@ MAX_REASONABLE_Y = 10
 
 main_path = os.path.abspath(os.path.dirname(__file__))
 gl.MAIN_PATH = main_path
+
+
+def _install_process_spawn_debug_hooks():
+    if os.getenv("SC_DEBUG_PROCESS_SPAWN", "0").lower() in ("", "0", "false", "no"):
+        return
+
+    debug_pid = os.getpid()
+    stack_limit = 14
+    log_all_subprocess = os.getenv("SC_DEBUG_PROCESS_SPAWN_SUBPROC_ALL", "0").lower() in ("1", "true", "yes")
+
+    def _emit(msg: str):
+        try:
+            print(f"[proc-debug pid={os.getpid()}] {msg}", file=sys.stderr, flush=True)
+        except Exception:
+            pass
+
+    # Hook multiprocessing process starts to identify which code path creates long-lived children.
+    try:
+        try:
+            start_method = multiprocessing.get_start_method(allow_none=True)
+        except TypeError:
+            start_method = multiprocessing.get_start_method()
+        _emit(f"multiprocessing start_method={start_method!r}")
+
+        original_mp_start = multiprocessing.process.BaseProcess.start
+
+        def mp_start_wrapper(self, *args, **kwargs):
+            target = getattr(self, "_target", None)
+            target_name = getattr(target, "__qualname__", None) or repr(target)
+            stack = "".join(traceback.format_stack(limit=stack_limit))
+            _emit(
+                "multiprocessing start "
+                f"name={getattr(self, 'name', None)!r} target={target_name} "
+                f"daemon={getattr(self, 'daemon', None)}\n{stack}"
+            )
+            return original_mp_start(self, *args, **kwargs)
+
+        multiprocessing.process.BaseProcess.start = mp_start_wrapper
+    except Exception as e:
+        _emit(f"failed to patch multiprocessing start: {e!r}")
+
+    # Hook multiprocessing's low-level helper spawns (resource_tracker / forkserver).
+    try:
+        import multiprocessing.util as _mp_util
+        original_spawnv_passfds = _mp_util.spawnv_passfds
+
+        def spawnv_passfds_wrapper(path, args, passfds):
+            stack = "".join(traceback.format_stack(limit=stack_limit))
+            _emit(f"multiprocessing.util.spawnv_passfds path={path!r} args={args!r} passfds={passfds!r}\n{stack}")
+            return original_spawnv_passfds(path, args, passfds)
+
+        _mp_util.spawnv_passfds = spawnv_passfds_wrapper
+    except Exception as e:
+        _emit(f"failed to patch multiprocessing.util.spawnv_passfds: {e!r}")
+
+    # Hook subprocess launches; these may create plugin backends that inherit the process title.
+    try:
+        original_popen_init = _debug_subprocess.Popen.__init__
+
+        def popen_init_wrapper(self, *args, **kwargs):
+            cmd = None
+            if args:
+                cmd = args[0]
+            else:
+                cmd = kwargs.get("args")
+            cmd_text = repr(cmd)
+            interesting = log_all_subprocess or any(token in cmd_text for token in (
+                "StreamController",
+                "python",
+                "plugin",
+                "rpyc",
+                "__mp_main__",
+            ))
+            if interesting:
+                stack = "".join(traceback.format_stack(limit=stack_limit))
+                _emit(f"subprocess.Popen args={cmd!r}\n{stack}")
+            return original_popen_init(self, *args, **kwargs)
+
+        _debug_subprocess.Popen.__init__ = popen_init_wrapper
+    except Exception as e:
+        _emit(f"failed to patch subprocess.Popen: {e!r}")
+
+    _emit(f"process spawn debug hooks installed (root_pid={debug_pid})")
+
+
+_install_process_spawn_debug_hooks()
 
 def write_logs(record):
     gl.logs.append(record)
